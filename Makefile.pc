@@ -1,0 +1,15 @@
+# make -f Makefile.pc: vrhost, the same game on a PC without a window, for tests: scripted buttons in, pictures out (src/host.c).
+#   ./vrhost rom.32x frames [-k from:to:button]... [-s frame]...     buttons: 0 B, 1 A, 3 Start, 4 up, 5 down, 6 left, 7 right, 8 C
+# GEP=2 draws the races as the PSP does. src/vec_c.c is src/vec.S in C: made again when that changes (needs pspdev).
+G := $(wildcard gen/*.c)
+S := src/hw.c src/run.c src/vdp.c src/md.c src/sound.c src/extra.c src/poly.c src/geo.c src/vec_c.c src/style.c src/host.c
+O := $(patsubst %.c,build-pc/%.o,$(notdir $(G) $(S)))
+CF := -DVR_DEBUG -O1 -g -w -fno-strict-aliasing -Isrc -Igen
+vrhost: $(O)
+	gcc -g -o $@ $^ -lm
+build-pc/%.o: gen/%.c src/*.h
+	@mkdir -p build-pc; gcc $(CF) -c $< -o $@
+build-pc/%.o: src/%.c src/*.h
+	@mkdir -p build-pc; gcc $(CF) -c $< -o $@
+src/vec_c.c: src/vec.S tools/vec2c.py
+	@mkdir -p build-pc; $(PSPDEV)/bin/psp-gcc -c -o build-pc/vec.o src/vec.S && PSPDEV=$(PSPDEV) python3 tools/vec2c.py build-pc/vec.o > $@
