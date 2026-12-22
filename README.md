@@ -109,4 +109,5 @@ This is a fan project, not affiliated with or endorsed by SEGA. Virtua Racing is
 The port itself was made by Claude, but under heavy guidance from myself. Especially on the QoL improvements and testing, they were all my idea and tested everything.
 
 Just as a fun fact, and a remidner for how bad AI can be to those who say that "it just does everything", this is what it thought it would be a good idea as a pause menu on a 1993 arcade game.
-![Preview](https://claude.ai/api/7e948453-43e3-4db7-be59-51fab7318313/files/6dd2d54c-a9dc-5944-8d80-16d23926a908/preview)
+
+<img width="480" height="272" alt="image" src="https://github.com/user-attachments/assets/376e1bee-22a6-4bb5-94d2-4a8fc48283b8" />
