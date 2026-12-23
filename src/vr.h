@@ -24,6 +24,20 @@ extern u8 sdram[0x40000] __attribute__((aligned(64)));   // SH-2 SDRAM (0x060000
 extern u8 fbuf[2][0x20000] __attribute__((aligned(64))); // the two 32X frame buffers
 extern u8 *fb_w;                                         // the one being drawn (the other is on the screen)
 
+// The PSP's caches hold lines of 64 bytes. LINE_NEW: this line is about to be written whole, so what memory has of it
+// need not be read first ("create dirty exclusive"). LINE_ASK: this one is wanted soon.
+#ifdef PSP
+#define LINE_NEW(p) __asm__ volatile("cache 0x18, 0(%0)" : : "r"(p) : "memory")
+#define LINE_ASK(p) __asm__ volatile("cache 0x1e, 0(%0)" : : "r"(p))
+#elif defined(SIM)
+void line_new(void *p); // (for the cost simulator)
+#define LINE_NEW(p) line_new(p)
+#define LINE_ASK(p) ((void)(p))
+#else
+#define LINE_NEW(p) ((void)(p))
+#define LINE_ASK(p) ((void)(p))
+#endif
+
 INL u32 m8(const u8 *p, u32 a) { return p[a ^ 1]; }
 INL u32 m16(const u8 *p, u32 a) { return *(const u16a *)(p + a); }
 INL u32 m32(const u8 *p, u32 a) {

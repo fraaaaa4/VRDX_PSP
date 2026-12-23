@@ -17,12 +17,14 @@
 #include "geo.h"
 #include "md.h"
 #include "style.h"
+#include "extra.h"
 #define NI __attribute__((noinline))
-GVtx geo_v[GEO_VTX] __attribute__((aligned(64)));
-GFan geo_fan[GEO_FAN];
+PVtx geo_v[GEO_VTX] __attribute__((aligned(64)));
+GFan geo_fan[GEO_FAN] __attribute__((aligned(64)));
+static u8 *fresh; // the first line of geo_v not yet claimed for writing
 int geo_nv, geo_nf;
-GAt geo_at[GEO_BUCKET] __attribute__((aligned(64)));
-int geo_far = 0x7000000, geo_most;
+u16 geo_key[GEO_FAN] __attribute__((aligned(64))), geo_order[GEO_FAN] __attribute__((aligned(64)));
+int geo_far = 0x7000000, geo_most, geo_cells = 1000;
 
 // ---- gathering: instead of working a model out, the translated code leaves its name and its matrix here
 #define NMTX 96
@@ -31,7 +33,8 @@ typedef struct {
     float m[12];
     u32 slot;
     s16 from;
-    u8 spin;
+    u8 spin, lit; // (a rival's lamps are)
+    float at[3], speed, brake;
 } Mtx; // rows x y z: three factors and the shift; `from`: its like in the step before
 typedef struct {
     u32 ptr;
@@ -73,31 +76,42 @@ static void further(Scene *c, int k, const Mod *like) {
     for (int i = 0; i < n; i++) all[i] = m32a(sdram, 0xc000 + i * 4);
     n0 = n;
     u32 t = m32(rom, 0x7248 + (m16(ram68, 0xc8a0) & 0x1c)), empty = 0x2207fffe;
-    int x0, z0;
     if (geo_far > 0xff0000 && t >= 0x95c000 && t <= 0x961000) {
         t = t - 0x900000 + 0x100000;
         float cx = -(m[0] * m[3] + m[4] * m[7] + m[8] * m[11]) / 2048,
               cz = -(m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / 2048; // where the camera is
         geo_most = 0;
-        x0 = (int)floorf(cx / 2048) + 16;
-        z0 = 15 - (int)floorf(cz / 2048);
-        int R = geo_far / 0x400000 * 3 / 2 + 1;
-        if (R > 31) R = 31;
-        for (int r = z0 - R; r <= z0 + R; r++)
-            for (int q = x0 - R; q <= x0 + R; q++) {
-                if (r < 0 || r > 31 || q < 0 || q > 31 || n >= 256) continue;
-                u32 p = m32(rom, t + (r * 32 + q) * 4);
-                if (p == empty || p >> 24 != 0x22) continue;
-                float dx = ((q - 16 + .5f) * 2048 - cx) * 2048, dz = ((15 - r + .5f) * 2048 - cz) * 2048,
-                      z = m[8] * dx + m[10] * dz, x = m[0] * dx + m[2] * dz;
-                if (z < -0x300000 || z > geo_far || fabsf(x) > (z > 0 ? z : 0) * (170 / 112.f) + 0x300000) continue;
-                int i = 0;
-                while (i < n0 && all[i] != p) i++;
-                if (i == n0) {
-                    all[n++] = p;
-                    if (z > geo_most) geo_most = (int)z;
+        static struct {
+            u32 p;
+            float x, z;
+        } square[32 * 32]; // the course's squares that hold something, and their middles
+        static int nsq;
+        static u32 of_t;
+        if (t != of_t) {
+            of_t = t;
+            nsq = 0;
+            for (int r = 0; r < 32; r++)
+                for (int q = 0; q < 32; q++) {
+                    u32 p = m32(rom, t + (r * 32 + q) * 4);
+                    if (p == empty || p >> 24 != 0x22) continue;
+                    square[nsq].p = p;
+                    square[nsq].x = (q - 16 + .5f) * 2048;
+                    square[nsq++].z = (15 - r + .5f) * 2048;
                 }
+        }
+        const float ax = m[8] * 2048, az = m[10] * 2048, bx = m[0] * 2048, bz = m[2] * 2048, far = geo_far;
+        for (int j = 0; j < nsq && n < 256; j++) {
+            float dx = square[j].x - cx, dz = square[j].z - cz, z = ax * dx + az * dz;
+            if (z < -0x300000 || z > far) continue;
+            if (fabsf(bx * dx + bz * dz) > (z > 0 ? z : 0) * (170 / 112.f) + 0x300000) continue;
+            u32 p = square[j].p;
+            int i = 0;
+            while (i < n0 && all[i] != p) i++;
+            if (i == n0) {
+                all[n++] = p;
+                if (z > geo_most) geo_most = (int)z;
             }
+        }
     }
     geo_fades(all, n);
     for (int i = n0; i < n && c->n < NMOD; i++) {
@@ -122,8 +136,9 @@ int geo_take(SH2 *s) { // true: taken
     if (c->n >= NMOD) return 0;
     int fresh = 0;
     u32 slot = at_slot[s->cpu];
-    int k = 0;
-    while (k < c->nm && c->m[k].slot != slot) k++;
+    int k = c->n ? c->o[c->n - 1].mtx : 0; // (mostly the same thing's as the last)
+    if (k >= c->nm || c->m[k].slot != slot)
+        for (k = 0; k < c->nm && c->m[k].slot != slot;) k++;
     if (k == c->nm) {
         if (k == NMTX) return 0;
         fresh = 1;
@@ -131,6 +146,8 @@ int geo_take(SH2 *s) { // true: taken
         Mtx *m = &c->m[k];
         m->slot = slot;
         m->from = -1;
+        m->lit = 2;
+        m->speed = m->brake = 0;
         for (int i = 0; i < 12; i++) m->m[i] = (float)(s32)m32a(s->da, 0x740 + i * 4) * (i % 4 == 3 ? 1 : 1 / 65536.f);
     }
     Mod *o = &c->o[c->n++];
@@ -150,6 +167,8 @@ int geo_take(SH2 *s) { // true: taken
 }
 
 // ---- which matrix of the step before is the same thing's
+static int rival_lit(u32 slot);
+#define CAR 0x600ca30u
 static float jump(const Mtx *a, const Mtx *b) {
     float d = 0;
     for (int i = 3; i < 12; i += 4) d += fabsf(a->m[i] - b->m[i]);
@@ -216,6 +235,21 @@ static void join(Scene *a, Scene *b) {
             q->from = k;
             q->spin = turn(&a->m[k], q) < 2.3f;
         } // (a wheel that has gone far round: only its place is followed)
+        if (fam == 1 || q->slot == CAR) { // a car: how fast it goes, whether it brakes, and whether its lamps are lit
+            const Mtx *o = k >= 0 ? &a->m[k] : 0;
+            for (int j = 0; j < 3; j++)
+                q->at[j] =
+                    (B[j] * (q->m[3] - B[3]) + B[4 + j] * (q->m[7] - B[7]) + B[8 + j] * (q->m[11] - B[11])) / 64000;
+            if (o && o->lit != 2) {
+                float x = q->at[0] - o->at[0], y = q->at[1] - o->at[1], z = q->at[2] - o->at[2];
+                q->speed = sqrtf(x * x + y * y + z * z); // metres a step, of a twentieth of a second
+                float less = o->speed - q->speed, b = o->brake * .75f;
+                if (less > .02f && o->speed > 0) b += less > .06f ? .5f : .25f;
+                q->brake = b > 1 ? 1 : b < .04f ? 0 : b;
+                q->lit = o->lit;
+            } else
+                q->lit = rival_lit(q->slot);
+        }
     }
     joined = 1;
 }
@@ -416,22 +450,496 @@ static void c_shapes(const void *in, void *out, int n, const float *k) {
         o[4] = MOST(sx);
         o[5] = MOST(sy);
         o[6] = MOST(z);
-        o[7] = 0;
+        int fl = (o[0] < -k[8]) | (o[1] < -k[9]) << 1 | (o[4] > k[10]) << 2 | (o[5] > k[11]) << 3;
+        if (o[4] <= -k[4] || o[5] <= -k[5] || o[0] >= k[6] || o[1] >= k[7] || o[5] - o[1] < k[16]) fl |= 32;
         o[8] = (b->sx - a->sx) * (c->sy - b->sy) - (b->sy - a->sy) * (c->sx - b->sx);
         o[9] = (c->sx - a->sx) * (d->sy - b->sy) - (c->sy - a->sy) * (d->sx - b->sx);
         o[10] = a->z + b->z + c->z;
         o[11] = o[10] + d->z;
+        if (o[8] * k[17] > k[18]) fl |= 16;
+        memcpy(&o[7], &fl, 4);
     }
 }
+// vec_edges of vec.S in C: the outline of n corners half a dot further out, two points for each, as a fan. How many of
+// the edges are not level.
+static int c_edges(const void *in, void *out, u32 c, const float *k, int n) {
+    const Corner *const *p = in;
+    PVtx *o = out;
+    int s = p[0]->sy - p[n - 1]->sy > 0 ? 1 : -1, ok = 0;
+    for (int i = 0; i < n; i++, o += 2) {
+        float d = p[i + 1 == n ? 0 : i + 1]->sy - p[i]->sy;
+        int t = (d > 0) - (d < 0);
+        o[0].c = o[1].c = c;
+        o[0].x = p[i]->sx + s * k[0];
+        o[1].x = p[i]->sx + t * k[0];
+        o[0].y = o[1].y = p[i]->sy + (s - t) * k[1];
+        o[0].z = o[1].z = 0;
+        ok += t != 0;
+        s = t;
+    }
+    return ok == n ? n == 4 ? 0x40800000 : 0x40400000 : 0; // (4 and 3 as floats)
+}
+typedef int Edges(const void *, void *, u32, const float *);
+static int c_edges4(const void *p, void *o, u32 c, const float *k) { return c_edges(p, o, c, k, 4); }
+static int c_edges3(const void *p, void *o, u32 c, const float *k) { return c_edges(p, o, c, k, 3); }
 #ifdef PSP
 Loop vec_corners, vec_shapes;
+int vec_edges4(const void *, void *, u32, const float *), vec_edges3(const void *, void *, u32, const float *);
+Loop vec_light;
+int vec_reach(const void *, void *, int, const float *);
 #else
-Loop vec_corners_c, vec_shapes_c;
+int vec_corners_c(const void *, void *, int, const float *), vec_shapes_c(const void *, void *, int, const float *);
+int vec_edges4_c(const void *, void *, u32, const float *), vec_edges3_c(const void *, void *, u32, const float *);
+int vec_light_c(const void *, void *, int, const float *), vec_reach_c(const void *, void *, int, const float *);
+#define vec_light vec_light_c
+#define vec_reach vec_reach_c
 #define vec_corners vec_corners_c
 #define vec_shapes vec_shapes_c
+#define vec_edges4 vec_edges4_c
+#define vec_edges3 vec_edges3_c
 #endif
 static Loop *corners = c_corners, *shapes3 = c_shapes;
+static Edges *edges4 = c_edges4, *edges3 = c_edges3;
 int geo_vec = 1; // geo_vec: 1 try it, 2 in use, 0 not
+static const GView *G;
+static float focal, nearz;
+static struct {
+    float fx, fy, ox, oy, gx, gy, w, h;
+} S; // from the camera to the screen, and the screen's sides
+static int trim(PVtx *v, int n, int axis, float at,
+                int less) { // a convex outline against one edge of the screen, in place
+    PVtx t[24];
+    int m = 0;
+    memcpy(t, v, n * sizeof *v);
+#define CO(p) (axis ? (p)->y : (p)->x)
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        float a = CO(&t[j]) - at, b = CO(&t[i]) - at;
+        if (less) a = -a, b = -b;
+        if ((a < 0) != (b < 0)) {
+            float k = a / (a - b);
+            v[m].x = t[j].x + (t[i].x - t[j].x) * k;
+            v[m].y = t[j].y + (t[i].y - t[j].y) * k;
+            v[m].z = t[j].z + (t[i].z - t[j].z) * k;
+            v[m].c = t[i].c;
+            if (axis)
+                v[m].y = at;
+            else
+                v[m].x = at;
+            m++;
+        }
+        if (b >= 0) v[m++] = t[i];
+    }
+    return m;
+}
+// A distance as a number below GEO_BUCKET. As fine as the original's within the four squares it draws, coarser beyond.
+INL int bucket(s32 depth) {
+    int b = depth < 0x100000    ? depth >> 11
+            : depth < 0x1000000 ? 384 + (depth >> 13)
+                                : 2432 + ((depth - 0x1000000) >> 16);
+    return b < 0 ? 0 : b >= GEO_BUCKET ? GEO_BUCKET - 1 : b;
+}
+// A float's bits as an integer: above, at or below zero like the float itself.
+INL s32 sign_of(float f) {
+    s32 u;
+    memcpy(&u, &f, 4);
+    return u;
+} // (above, at or below zero, as a number)
+// The outline of n corners half a dot further out all round, as a fan at v; its length. (The original fills every dot
+// its edges touch.) Corner by corner: any number of them, and edges that are level.
+NI static int outline(PVtx *v, const Corner *const *p, int n, u32 c, float turn) {
+    PVtx *o = v;
+    const float gx = S.gx, gy = S.gy;
+#define PUT(X, Y) (o->c = c, o->x = (X), o->y = (Y), o->z = 0, o++)
+    float x[8], y[8];
+    s32 d[8];
+    int m = 0;
+    for (int i = 0; i < n; i++) { // clockwise
+        const Corner *q = p[turn >= 0 ? i : n - 1 - i];
+        float X = q->sx, Y = q->sy;
+        if (m && X == x[m - 1] && Y == y[m - 1]) continue;
+        x[m] = X;
+        y[m] = Y;
+        m++;
+    }
+    while (m > 1 && x[m - 1] == x[0] && y[m - 1] == y[0]) m--;
+    if (m < 2) return 0;
+    for (int i = 0; i + 1 < m; i++) d[i] = sign_of(y[i + 1] - y[i]);
+    d[m - 1] = sign_of(y[0] - y[m - 1]);
+    s32 in = d[m - 1];
+    for (int i = 0; i < m; i++) {
+        s32 out = d[i];
+        float X = x[i], Y = y[i];
+        if (in > 0 && out > 0)
+            PUT(X + gx, Y);
+        else if (in < 0 && out < 0)
+            PUT(X - gx, Y);
+        else if (in > 0 && out < 0)
+            PUT(X + gx, Y + gy), PUT(X - gx, Y + gy);
+        else if (in < 0 && out > 0)
+            PUT(X - gx, Y - gy), PUT(X + gx, Y - gy);
+        else if (in > 0)
+            PUT(X + gx, Y + gy);
+        else if (in < 0)
+            PUT(X - gx, Y - gy);
+        else if (out > 0)
+            PUT(X + gx, Y - gy);
+        else if (out < 0)
+            PUT(X - gx, Y + gy);
+        in = out;
+    }
+    return o - v;
+}
+static const u32 *paint;                            // the colours, ready for the chip; 0: not drawn
+static float KE[2][4] __attribute__((aligned(16))); // for vec_edges: half a dot, for shapes one way round and the other
+// Room for n more corners at v: claimed for writing, so nothing is read from memory for it.
+INL void claim(PVtx *v, int n) {
+    u8 *f = fresh, *end = (u8 *)(v + n);
+    for (; f < end; f += 64) LINE_NEW(f);
+    fresh = f;
+}
+// An outline cut at the edges of the screen it reaches over. Its length.
+NI static int cut_off(PVtx *v, int m, int over) {
+    if (over & 1 && m) m = trim(v, m, 0, 0, 0);
+    if (over & 4 && m) m = trim(v, m, 0, S.w, 1);
+    if (over & 2 && m) m = trim(v, m, 1, 0, 0);
+    if (over & 8 && m) m = trim(v, m, 1, S.h, 1);
+    return m;
+}
+// The fan of m corners at v is number i: its place in the picture, and the chip's words for it.
+INL void note(int i, const PVtx *v, int m, s32 depth, u32 c) {
+    geo_key[i] = GEO_BUCKET - 1 - bucket(depth) | (c < 0xff000000) << 15;
+    geo_fan[i].v = FAN_AT(v);
+    geo_fan[i].n = 4 << 24 | 5 << 16 | m;
+}
+// ---- the cars' lamps. (A metre is 1000 of the models' units; the ground is at height 0 of a car's space.)
+#define LAMPS 3
+PVtx geo_lv[GEO_LIT];
+GLit geo_lit[GEO_LITS];
+int geo_nl, geo_lamps, geo_smooth;
+static int lit_n;
+int lamps_can(void) { return opt_time == NIGHT && m8(ram68, 0xc8c9) == 2; }
+typedef struct {
+    float m[12];                                             // the camera's place of a point of the car, in metres
+    float brake, dist;                                       // 0..1; metres from the camera
+    float far;                                               // the depth, in metres, beyond which it lights nothing
+    float light[16] __attribute__((aligned(16))), reach[28]; // for vec_light and vec_reach
+    u32 slot;
+    int own, on; // the player's; its lamps are lit
+} Lamp;
+static Lamp lamp[LAMPS];
+static int nlamp, cells; // the cars whose lamps count in this picture, nearest first; what may still be cut up in it
+static float lamp_z;     // nothing further than this gets any light
+static u32 owner;        // whose part the model being worked out is: a car's body by its slot, or 0
+static u32 chance;       // this race's
+#define NOSE 2.f
+#define TAIL -1.95f // (of the car, in metres, and how far its beams go)
+#define REACH 105.f
+static const float hour_[3] = {.27f, .33f, .56f}; // the hour's own light
+// vec_light's numbers: two dipped beams, wider with the way, soft at their sides, cut off above; what spills to the
+// sides near the car; the tail lamps' red on the road. Then the camera, the shape's colour in the hour's light, the
+// beams' and the red one, how many lamps and each of them.
+enum { KL_COLOUR = 32, KL_LAMPS = 48 };
+static float KL[KL_LAMPS + 16 * LAMPS] __attribute__((aligned(16))) = {
+    .95f, .29f, .8f, 1.45f, 1 / 46.f, -.45f, .8f,         .055f, REACH / 50, -1 / 50.f, .3f,  .14f, 2.6f, .42f,
+    .42f, .4f,  .5f, .25f,  1 / 26.f, 2.9f,  TAIL - NOSE, 1.3f,  .35f,       1 / 8.f,   .45f, -.3f, -.2f, .17f};
+INL float in01(float a) { return a < 0 ? 0 : a > 1 ? 1 : a; }
+// vec_light of vec.S in C.
+static void c_light(const void *in, void *out, int fours, const float *k) {
+    float P[24];
+    memcpy(P, in, sizeof P);
+    PVtx *o = out;
+    int on;
+    memcpy(&on, k + KL_LAMPS - 4, 4);
+    for (; fours; fours--)
+        for (int i = 0; i < 4; i++, o++) {
+            float X = P[i], Y = P[4 + i], Z = P[8 + i], B = 0, R = 0;
+            for (const float *L = k + KL_LAMPS, *e = L + 16 * on; L < e; L += 16) {
+                float x = L[0] * X + L[1] * Y + L[2] * Z + L[3], y = L[4] * X + L[5] * Y + L[6] * Z + L[7],
+                      d = L[8] * X + L[9] * Y + L[10] * Z + L[11];
+                if (d >= k[25]) {
+                    float w = 1 / (k[0] + k[1] * d), p = (x + k[2]) * w, q = (x - k[2]) * w,
+                          up = y + k[5] > 0 ? y + k[5] : 0;
+                    p = in01(1 - p * p);
+                    q = in01(1 - q * q);
+                    up /= k[6] + k[7] * d;
+                    float way = d * k[4], beam = (p * p + q * q) * in01(k[10] + k[11] * d) * in01(k[8] + k[9] * d) *
+                                                 k[3] / ((1 + way * way) * (1 + up * up));
+                    p = x / (k[12] + k[13] * d);
+                    p = in01(1 - p * p);
+                    up = y - k[15] > 0 ? y - k[15] : 0;
+                    beam += p * p * in01(1 - k[18] * d) * in01(k[16] + k[17] * d) * k[14] / (1 + up);
+                    B += beam * L[12];
+                }
+                d = k[20] - d;
+                if (d >= k[26]) {
+                    float p = x / (k[21] + k[22] * d), f = in01(1 - k[23] * d), h = k[24] - (y > 0 ? y : 0);
+                    if (h > 0) R += in01(1 - p * p) * f * f * h * L[13];
+                }
+            }
+            float s = 1 - k[27] * (B + R < k[19] ? B + R : k[19]); // (strong light gains less)
+            o->c = 0;
+            for (int j = 0; j < 4; j++) {
+                float v = k[32 + j] + (k[36 + j] * B + k[40 + j] * R) * s;
+                o->c |= (u32)(v > 255 ? 255 : v) << 8 * j;
+            }
+            o->x = X * k[28] / Z + k[30];
+            o->y = Y * k[29] / Z + k[31];
+            o->z = 0;
+            for (int j = 0; j < 12; j += 4) P[j + i] += P[12 + j + i];
+        }
+}
+// vec_reach of vec.S in C.
+static int c_reach(const void *in, void *o, int n, const float *k) {
+    const float *P = in;
+    int c[8] = {0};
+    (void)o, (void)n;
+    for (int i = 0; i < 4; i++) {
+        float x = k[0] * P[i] + k[1] * P[4 + i] + k[2] * P[8 + i] + k[3],
+              d = k[8] * P[i] + k[9] * P[4 + i] + k[10] * P[8 + i] + k[11], wide = k[14] + k[15] * d, e = k[16] - d;
+        c[0] += d<k[12], c[1] += d> k[13], c[2] += x > wide, c[3] += x < -wide;
+        c[4] += e<k[18], c[5] += e> k[19], c[6] += x > k[17], c[7] += x < -k[17];
+    }
+    int a = 0, b = 0;
+    for (int i = 0; i < 4; i++) a += c[i] == 4, b += c[4 + i] == 4;
+    return a + b * 256;
+}
+static Loop *light = c_light;
+typedef int Reach(const void *, void *, int, const float *);
+static Reach *reach = c_reach;
+// Which rivals drive with their lamps lit: about two in three.
+static int rival_lit(u32 slot) {
+    u32 h = (chance ^ slot * 0x9e3779b9u) * 2654435761u;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    return h % 100u < 64u;
+}
+static u32 owner_of(u32 slot) {
+    if (slot >= CAR && slot < 0x600cca0u) return CAR;
+    return slot >= 0x600cca0u && slot < 0x600d510u ? slot - (slot - 0x600cca0u) % 0x90 : 0;
+}
+static void lamps_find(const Scene *b, float (*mm)[12]) {
+    static int was;
+    nlamp = 0;
+    int can = lamps_can();
+    if (can && !was) chance = frames;
+    was = can;
+    if (!can) return;
+    float far = 0;
+    cells = geo_cells;
+    for (int k = 0; k < b->nm; k++) {
+        const Mtx *q = &b->m[k];
+        int own = q->slot == CAR;
+        if (!own && family(q->slot) != 1) continue;
+        Lamp L;
+        for (int i = 0; i < 12; i++) L.m[i] = mm[k][i] * (i % 4 == 3 ? 1 / 64000.f : 1);
+        L.own = own;
+        L.slot = q->slot;
+        L.on = own ? geo_lamps : q->lit;
+        L.brake = own && !game_replay() ? pad[0] >> 6 & 1 : q->brake;
+        L.dist = sqrtf(L.m[3] * L.m[3] + L.m[7] * L.m[7] + L.m[11] * L.m[11]);
+        if (L.dist > 160 || L.m[11] < -90) continue;
+        float s = 1 / (L.m[0] * L.m[0] + L.m[4] * L.m[4] + L.m[8] * L.m[8] + 1e-9f), *r = L.light;
+        for (int i = 0; i < 3; i++, r += 4) { // the car's space (z from its nose on) from the camera's
+            for (int j = 0; j < 3; j++) r[j] = L.m[4 * j + i] * s;
+            r[3] = -(r[0] * L.m[3] + r[1] * L.m[7] + r[2] * L.m[11]) - (i == 2 ? NOSE : 0);
+        }
+        L.light[12] = L.on ? 1 : 0;
+        L.light[13] = (L.on ? .55f : 0) + 1.1f * L.brake;
+        L.light[14] = L.light[15] = 0;
+        static const float side[16] = {-.3f, REACH, 2.6f, .42f, TAIL - NOSE, 3.6f, -.2f, 8, 256};
+        memcpy(L.reach, L.light, 48);
+        memcpy(L.reach + 12, side, sizeof side);
+        L.far = L.m[11] + 9 + (L.on ? (L.m[10] > 0 ? L.m[10] : 0) * REACH + 30 : 0);
+        if (own) L.dist = -1; // (always the first)
+        int at = nlamp < LAMPS ? nlamp++ : LAMPS - 1;
+        if (at == LAMPS - 1 && nlamp == LAMPS && lamp[at].slot && lamp[at].dist < L.dist && at < nlamp - 1) continue;
+        while (at > 0 && lamp[at - 1].dist > L.dist) lamp[at] = lamp[at - 1], at--;
+        lamp[at] = L;
+    }
+    for (int i = 0; i < nlamp; i++)
+        if (lamp[i].far > far) far = lamp[i].far;
+    lamp_z = far * 64000;
+    const float g[4] = {S.fx, -S.fy, S.ox, S.oy};
+    memcpy(KL + 28, g, sizeof g);
+}
+// trim, for corners with colours of their own.
+static u32 between(u32 a, u32 b, float k) {
+    u32 c = 0;
+    for (int i = 0; i < 24; i += 8) {
+        int x = a >> i & 255, y = b >> i & 255;
+        c |= (u32)(x + (int)((y - x) * k)) << i;
+    }
+    return c | (a & 0xff000000);
+}
+static int trim_lit(PVtx *v, int n) {
+    PVtx t[24];
+    for (int s = 0; s < 4 && n; s++) {
+        int m = 0;
+        memcpy(t, v, n * sizeof *v);
+        for (int i = 0, j = n - 1; i < n; j = i++) {
+            float a = s == 0   ? t[j].x
+                      : s == 1 ? S.w - t[j].x
+                      : s == 2 ? t[j].y
+                               : S.h - t[j].y,
+                  b = s == 0   ? t[i].x
+                      : s == 1 ? S.w - t[i].x
+                      : s == 2 ? t[i].y
+                               : S.h - t[i].y;
+            if ((a < 0) != (b < 0)) {
+                float k = a / (a - b);
+                v[m].x = s == 0 ? 0 : s == 1 ? S.w : t[j].x + (t[i].x - t[j].x) * k;
+                v[m].y = s == 2 ? 0 : s == 3 ? S.h : t[j].y + (t[i].y - t[j].y) * k;
+                v[m].z = 0;
+                v[m++].c = between(t[j].c, t[i].c, k);
+            }
+            if (b >= 0) v[m++] = t[i];
+        }
+        n = m;
+    }
+    return n;
+}
+// A shape of three or four corners and its colour's number, in reach of a lamp: in the light its corners get, a large
+// one cut into a finer grid. False: no lamp reaches it.
+#define GRID 8
+NI static int lit_shape(const Corner *const *l, int n, int col, u32 a, s32 depth, float turn) {
+    static float in[24] __attribute__((aligned(16)));
+    float *X = in, *Y = in + 4, *Z = in + 8, least = 1e9f;
+    const float ux = 1 / S.fx, uy = 1 / S.fy;
+    for (int k = 0; k < 4; k++) {
+        const Corner *q = l[k < n ? k : n - 1];
+        float z = q->z * (1 / 64000.f);
+        X[k] = (q->sx - S.ox) * z * ux;
+        Y[k] = (S.oy - q->sy) * z * uy;
+        Z[k] = z;
+        if (z < least) least = z;
+    }
+    int on = 0;
+    float *to = KL + KL_LAMPS;
+    for (int i = 0; i < nlamp; i++) {
+        const Lamp *L = &lamp[i];
+        if (L->slot == owner || least > L->far) continue; // (not its own car)
+        int r = reach(in, 0, 0, L->reach);
+        if ((r & 255 || !L->on) && (r > 255 || L->light[13] <= 0)) continue;
+        memcpy(to, L->light, sizeof L->light);
+        to += 16;
+        on++;
+    }
+    if (!on || geo_nf > GEO_FAN - 80 || geo_nv > GEO_VTX - 600) return 0;
+    geo_smooth = 1;
+    memcpy(&KL[KL_LAMPS - 4], &on, 4);
+    {
+        u32 day = pal32[col];
+        const float d[3] = {(day & 31) * 8.23f, (day >> 5 & 31) * 8.23f, (day >> 10 & 31) * 8.23f};
+        float *k = KL + KL_COLOUR;
+        for (int i = 0; i < 3; i++) {
+            static const float beam[3] = {1, .93f, .75f}, red[3] = {1, .07f, .05f};
+            k[i] = d[i] * hour_[i];
+            k[4 + i] = d[i] * beam[i];
+            k[8 + i] = d[i] * red[i];
+        }
+        k[3] = a >> 24;
+    }
+    int way[4], over = 0; // way: of each edge, up or down the screen
+    const float gx = turn < 0 ? -S.gx : S.gx, gy = .5f * S.gy;
+    for (int k = 0; k < n; k++) {
+        const Corner *q = l[k];
+        float d = l[(k + 1) % n]->sy - q->sy;
+        way[k] = (d > 0) - (d < 0);
+        over |= q->sx < S.gx || q->sx > S.w - S.gx || q->sy < S.gy || q->sy > S.h - S.gy;
+    }
+    for (int k = 0, s = 0; k < 2 * n; k++) { // (a level one goes as the one before it)
+        if (way[k % n])
+            s = way[k % n];
+        else
+            way[k % n] = s;
+    }
+    float u = 0, w = 0;
+    for (int i = 0; i < 12; i += 4) {
+        float d = in[i + 1] - in[i], e = in[i + 2] - in[i + 3], f = in[i + 3] - in[i], g = in[i + 2] - in[i + 1];
+        u += d * d > e * e ? d * d : e * e;
+        w += f * f > g * g ? f * f : g * g;
+    }
+    float cell = least > 5 ? 1 / (.8f + .13f * (least - 5)) : 1.25f;
+    int nu = (int)(sqrtf(u) * cell) + 1, nw = (int)(sqrtf(w) * cell) + 1;
+    if (nu > GRID) nu = GRID;
+    if (nw > GRID) nw = GRID;
+    static PVtx g[GRID + 1][GRID + 4] __attribute__((aligned(16)));
+    if (nu * nw == 1 || cells < nu * nw) { // small: the outline, in the light its corners get
+        light(in, g[0], 1, KL);
+        PVtx *v = geo_v + geo_nv, *o = v;
+        claim(v, 24);
+        for (int k = 0; k < n; k++, o += 2) {
+            int s = way[(k + n - 1) % n], t = way[k];
+            o[0].c = o[1].c = g[0][k].c;
+            o[0].x = l[k]->sx + s * gx;
+            o[1].x = l[k]->sx + t * gx;
+            o[0].y = o[1].y = l[k]->sy + (s - t) * gy;
+            o[0].z = o[1].z = 0;
+        }
+        int m = 2 * n;
+        if (over) m = trim_lit(v, m);
+        if (m < 3) return 1;
+        note(geo_nf++, v, m, depth, a);
+        geo_nv += m;
+        return 1;
+    }
+    cells -= nu * nw;
+    const float iu = 1.f / nu, iw = 1.f / nw;
+    for (int j = 0; j <= nw; j++) {
+        static float row[24] __attribute__((aligned(16)));
+        float t = j * iw;
+        for (int i = 0; i < 12; i += 4) {
+            float e = in[i] + (in[i + 3] - in[i]) * t, f = in[i + 1] + (in[i + 2] - in[i + 1]) * t, d = (f - e) * iu;
+            row[i] = e;
+            row[i + 1] = e + d;
+            row[i + 2] = e + 2 * d;
+            row[i + 3] = e + 3 * d;
+            row[12 + i] = row[13 + i] = row[14 + i] = row[15 + i] = 4 * d;
+        }
+        light(row, g[j], (nu + 4) >> 2, KL);
+    }
+    { // its edges go out by half a dot, as an outline's
+        const int ab = way[0], bc = way[1], cd = way[n == 4 ? 2 : 1], da = way[n - 1];
+        for (int i = 1; i < nu; i++) g[0][i].x += ab * gx, g[nw][i].x += cd * gx;
+        for (int j = 1; j < nw; j++) g[j][0].x += da * gx, g[j][nu].x += bc * gx;
+        PVtx *q = &g[0][0];
+        q->x += (da + ab) * .5f * gx, q->y += (da - ab) * gy;
+        q = &g[0][nu];
+        q->x += (ab + bc) * .5f * gx, q->y += (ab - bc) * gy;
+        q = &g[nw][nu];
+        q->x += (bc + cd) * .5f * gx, q->y += (bc - cd) * gy;
+        q = &g[nw][0];
+        q->x += (cd + da) * .5f * gx, q->y += (cd - da) * gy;
+    }
+    for (int j = 0; j < nw; j++) {
+        if (!over) {
+            PVtx *v = geo_v + geo_nv, *o = v;
+            claim(v, 2 * GRID + 2);
+            for (int i = 0; i <= nu; i++) *o++ = g[j][i], *o++ = g[j + 1][i];
+            note(geo_nf, v, o - v, depth, a);
+            geo_fan[geo_nf++].n -= 1 << 16; // (a strip)
+            geo_nv += o - v;
+        } else
+            for (int i = 0; i < nu; i++) {
+                const PVtx q[4] = {g[j][i], g[j][i + 1], g[j + 1][i + 1], g[j + 1][i]};
+                int out = 0, all = 15;
+                for (int k = 0; k < 4; k++) {
+                    int c = (q[k].x < 0) | (q[k].x > S.w) << 1 | (q[k].y < 0) << 2 | (q[k].y > S.h) << 3;
+                    out |= c, all &= c;
+                }
+                if (all) continue;
+                PVtx *v = geo_v + geo_nv;
+                claim(v, 24);
+                v[0] = q[0], v[1] = q[1], v[2] = q[2], v[3] = q[3];
+                int m = out ? trim_lit(v, 4) : 4;
+                if (m < 3) continue;
+                note(geo_nf++, v, m, depth, a);
+                geo_nv += m;
+            }
+    }
+    return 1;
+}
 // Equal but for rounding.
 static int close_to(float a, float b) {
     float d = fabsf(a - b), m = fabsf(a) + fabsf(b);
@@ -440,7 +948,7 @@ static int close_to(float a, float b) {
 static void vec_try(void) { // does the vector unit say what C says?
     static s16 v[16 * 4] __attribute__((aligned(16)));
     static Corner A[16] __attribute__((aligned(16))), B[16] __attribute__((aligned(16)));
-    static float k[44] __attribute__((aligned(16))), n[4] __attribute__((aligned(16))),
+    static float k[44] __attribute__((aligned(16))), n[24] __attribute__((aligned(16))),
         ra[12 * 12] __attribute__((aligned(16))), rb[12 * 12] __attribute__((aligned(16)));
     static Poly p[12] __attribute__((aligned(16)));
     const void *la[12 * 5], *lb[12 * 5];
@@ -462,7 +970,7 @@ static void vec_try(void) { // does the vector unit say what C says?
     k[40] = 16; // (nothing near where rounding would decide)
     c_corners(v, A, 4, k);
     vec_corners(v, B, 4, k);
-    int seen = 0;
+    int seen = 0, flags = 0, all = 63, bright = 0, sides = 0;
     for (int i = 0; i < 16; i++) {
         seen |= A[i].c;
         if (A[i].c != B[i].c || !close_to(A[i].sx, B[i].sx) || !close_to(A[i].sy, B[i].sy) || !close_to(A[i].z, B[i].z))
@@ -472,6 +980,10 @@ static void vec_try(void) { // does the vector unit say what C says?
     n[1] = .011f;
     n[2] = -.007f;
     n[3] = .003f;
+    {
+        static const float m[20] = {5, 5, 5, 5, 9, 9, 9, 9, 1, 2, 4, 8, 25, -1, -20, 0, 1, 32, 32, 16};
+        memcpy(n + 4, m, sizeof m);
+    }
     for (int i = 0; i < 12; i++) {
         for (int j = 0; j < 4; j++) la[i * 5 + j] = &A[(i * 5 + j * 3) & 15], lb[i * 5 + j] = &B[(i * 5 + j * 3) & 15];
         for (int j = 0; j < 3; j++) p[i].n[j] = (s16)RND(16000);
@@ -484,11 +996,74 @@ static void vec_try(void) { // does the vector unit say what C says?
     for (int i = 0; i < 12 * 12; i++)
         if (i % 12 == 3) {
             if (memcmp(ra + i, rb + i, 4)) ok = 0;
-        } else if (i % 12 != 7) {
+        } else if (i % 12 == 7) {
+            int a, b;
+            memcpy(&a, ra + i, 4);
+            memcpy(&b, rb + i, 4);
+            if ((a & 31) != (b & 31) || a / 32 && !(b / 32) || b / 32 && !(a / 32)) ok = 0;
+            flags |= a, all &= a;
+        } else {
             float d = fabsf(ra[i] - rb[i]), m = fabsf(ra[i]) + fabsf(rb[i]);
             if (i % 12 == 8 || i % 12 == 9) m += 100000;
             if (d > m * 2e-5f + 1e-3f) ok = 0;
         }
+    S.gx = S.gy = KE[0][0] = .5f;
+    KE[0][1] = .25f;
+    for (int i = 0; i < 24; i++) { // the outlines
+        const Corner *q[4];
+        PVtx f[8], g[8] __attribute__((aligned(16)));
+        int c = 4 - i % 2, w = 0;
+        for (int j = 0; j < 4; j++) q[j] = &A[(i * 7 + j * 5) & 15];
+        int u = outline(f, q, c, 0xff81c2f3 + i, 1),
+            r = c == 4 ? vec_edges4(q, g, 0xff81c2f3 + i, KE[0]) : vec_edges3(q, g, 0xff81c2f3 + i, KE[0]);
+        if (r != (c == 4 ? 0x40800000 : 0x40400000)) ok = 0;
+        for (int j = 0; j < 2 * c; j++) { // (it says what is only one point twice)
+            if (j & 1 && g[j].x == g[j - 1].x) continue;
+            if (w >= u || g[j].c != f[w].c || g[j].z != 0 || !close_to(g[j].x, f[w].x) || !close_to(g[j].y, f[w].y))
+                ok = 0;
+            w++;
+        }
+        if (w != u) ok = 0;
+    }
+    { // the lamps' light
+        static float in[24] __attribute__((aligned(16))), k2[KL_LAMPS + 32] __attribute__((aligned(16)));
+        static PVtx a[8], b[8] __attribute__((aligned(16)));
+        static const float cam[20] = {300, -290, 240, 136, 20, 25, 40, 255, 90, 80, 70, 0, 90, 6, 5, 0},
+                           car[2][16] = {{.99f, .1f, .02f, .3f, -.1f, .99f, .05f, 1.2f, -.02f, -.05f, .99f, -7, 1, .9f},
+                                         {.9f, 0, .43f, -3, 0, 1, 0, .4f, -.43f, 0, .9f, -15, 1, .55f}};
+        int two = 2;
+        memcpy(k2, KL, 28 * 4);
+        memcpy(k2 + 28, cam, sizeof cam);
+        memcpy(k2 + KL_LAMPS - 4, &two, 4);
+        memcpy(k2 + KL_LAMPS, car, sizeof car);
+        for (int r = 0; r < 12; r++) {
+            for (int i = 0; i < 4; i++) {
+                in[i] = RND(5), in[4 + i] = RND(1) - .3f, in[8 + i] = 3 + r * 2 + i * 3;
+                in[12 + i] = RND(2), in[16 + i] = RND(.1f), in[20 + i] = 9;
+            }
+            c_light(in, a, 2, k2);
+            vec_light(in, b, 2, k2);
+            for (int i = 0; i < 8; i++) {
+                for (int j = 0; j < 32; j += 8) {
+                    int d = (int)(a[i].c >> j & 255) - (int)(b[i].c >> j & 255);
+                    if (d < -1 || d > 1)
+                        ok = 0, printf("r%d i%d j%d %08x %08x at %g %g %g\n", r, i, j, a[i].c, b[i].c, in[i & 3],
+                                       in[4 + (i & 3)], in[8 + (i & 3)]);
+                    if (j < 24) bright |= a[i].c >> j & 255;
+                }
+                if (!close_to(a[i].x, b[i].x) || !close_to(a[i].y, b[i].y) || b[i].z != 0) ok = 0;
+            }
+            static float side[28] __attribute__((aligned(16)));
+            static const float at[16] = {-.3f, REACH, 2.6f, .42f, TAIL - NOSE, 3.6f, -.2f, 8, 256};
+            memcpy(side, car[r & 1], 48);
+            memcpy(side + 12, at, sizeof at);
+            if (r > 5)
+                for (int i = 0; i < 4; i++) in[i] += r > 8 ? 14 : -14, in[8 + i] -= r % 3 * 8;
+            int x = c_reach(in, 0, 0, side), y = vec_reach(in, 0, 0, side);
+            if (x != y) ok = 0, printf("r%d reach %x %x\n", r, x, y);
+            sides |= x;
+        }
+    }
 #ifdef VR_DEBUG
     {
         float least = 1e9;
@@ -506,182 +1081,17 @@ static void vec_try(void) { // does the vector unit say what C says?
             if (f > .5f) f = 1 - f;
             if (f < cl) cl = f;
         }
-        printf("trial: %s, sides seen %x, nearest to a side %.0f, nearest shade %.4f, x %.2f y %.2f z %.0f turn %.1f\n",
-               ok ? "passed" : "FAILED", seen, least, cl, B[0].sx, B[0].sy, B[0].z, rb[8]);
+        printf("trial: %s, sides seen %x, nearest to a side %.0f, nearest shade %.4f, x %.2f y %.2f z %.0f turn %.1f, "
+               "flags %x %x, light %x sides %x\n",
+               ok ? "passed" : "FAILED", seen, least, cl, B[0].sx, B[0].sy, B[0].z, rb[8], flags, all, bright, sides);
     }
 #endif
-    if (ok) corners = vec_corners, shapes3 = vec_shapes;
+    if (ok)
+        corners = (Loop *)vec_corners, shapes3 = (Loop *)vec_shapes, edges4 = vec_edges4, edges3 = vec_edges3,
+        light = (Loop *)vec_light, reach = vec_reach;
     geo_vec = ok ? 2 : 0;
 }
 
-static const GView *G;
-static float focal, nearz;
-static struct {
-    float fx, fy, ox, oy, gx, gy, w, h, least, turn, y0, y1;
-} S; // from the camera to the screen, and the screen's sides
-static int trim(GVtx *v, int n, int axis, float at,
-                int less) { // a convex outline against one edge of the screen, in place
-    GVtx t[24];
-    int m = 0;
-    memcpy(t, v, n * sizeof *v);
-#define CO(p) (axis ? (p)->y : (p)->x)
-    for (int i = 0, j = n - 1; i < n; j = i++) {
-        float a = CO(&t[j]) - at, b = CO(&t[i]) - at;
-        if (less) a = -a, b = -b;
-        if ((a < 0) != (b < 0)) {
-            float k = a / (a - b);
-            v[m].x = t[j].x + (t[i].x - t[j].x) * k;
-            v[m].y = t[j].y + (t[i].y - t[j].y) * k;
-            v[m].z = t[j].z + (t[i].z - t[j].z) * k;
-            if (axis)
-                v[m].y = at;
-            else
-                v[m].x = at;
-            m++;
-        }
-        if (b >= 0) v[m++] = t[i];
-    }
-    return m;
-}
-// A distance as a place in geo_at. As fine as the original's within the four squares it draws, coarser beyond.
-INL int bucket(s32 depth) {
-    int b = depth < 0x100000    ? depth >> 11
-            : depth < 0x1000000 ? 384 + (depth >> 13)
-                                : 2432 + ((depth - 0x1000000) >> 16);
-    return b < 0 ? 0 : b >= GEO_BUCKET ? GEO_BUCKET - 1 : b;
-}
-// A float's bits as an integer: above, at or below zero like the float itself.
-INL s32 sign_of(float f) {
-    s32 u;
-    memcpy(&u, &f, 4);
-    return u;
-} // (above, at or below zero, as a number)
-// One shape: n corners, `turn` which way round, lo and hi the box around it. The original fills every dot its edges
-// touch: half a dot more all round, here.
-NI static void shape(const Corner *const *p, int n, u32 col, u32 alpha, s32 depth, float turn, const float *lo,
-                     const float *hi) {
-    if (geo_nf >= GEO_FAN || geo_nv > GEO_VTX - 24 || hi[0] <= 0 || lo[0] >= S.w || hi[1] <= S.y0 || lo[1] >= S.y1)
-        return;
-    GVtx *v = &geo_v[geo_nv], *o = v;
-    const float gx = S.gx, gy = S.gy;
-#define PUT(X, Y) (o->x = (X), o->y = (Y), o->z = 0, o++)
-#define TURN(X, Y, in, out)                                                                                            \
-    do {                                                                                                               \
-        if (in > 0) {                                                                                                  \
-            if (out > 0)                                                                                               \
-                PUT(X + gx, Y);                                                                                        \
-            else {                                                                                                     \
-                float y_ = Y + gy;                                                                                     \
-                PUT(X + gx, y_);                                                                                       \
-                PUT(X - gx, y_);                                                                                       \
-            }                                                                                                          \
-        } else if (out < 0)                                                                                            \
-            PUT(X - gx, Y);                                                                                            \
-        else {                                                                                                         \
-            float y_ = Y - gy;                                                                                         \
-            PUT(X - gx, y_);                                                                                           \
-            PUT(X + gx, y_);                                                                                           \
-        }                                                                                                              \
-    } while (0)
-    if (n <= 4) {                                                // nearly all: three or four corners, no level edge
-        const Corner *a = p[0], *b = p[1], *c = p[2], *e = p[3]; // (e: only looked at when there are four)
-        if (turn < 0) {
-            const Corner *t = b;
-            if (n == 3)
-                b = c, c = t;
-            else
-                b = e, e = t;
-        } // clockwise
-        float ax = a->sx, ay = a->sy, bx = b->sx, by = b->sy, cx = c->sx, cy = c->sy, ex, ey;
-        s32 ab, bc, ce, ea;
-        if (n == 3) {
-            ab = sign_of(by - ay);
-            bc = sign_of(cy - by);
-            ea = sign_of(ay - cy);
-            if (!ab || !bc || !ea) goto any;
-            TURN(ax, ay, ea, ab);
-            TURN(bx, by, ab, bc);
-            TURN(cx, cy, bc, ea);
-        } else {
-            ex = e->sx;
-            ey = e->sy;
-            ab = sign_of(by - ay);
-            bc = sign_of(cy - by);
-            ce = sign_of(ey - cy);
-            ea = sign_of(ay - ey);
-            if (!ab || !bc || !ce || !ea) goto any;
-            TURN(ax, ay, ea, ab);
-            TURN(bx, by, ab, bc);
-            TURN(cx, cy, bc, ce);
-            TURN(ex, ey, ce, ea);
-        }
-        goto done;
-    }
-any:
-    {
-        float x[8], y[8];
-        s32 d[8];
-        int m = 0;
-        if (turn >= 0)
-            for (int i = 0; i < n; i++) {
-                float X = p[i]->sx, Y = p[i]->sy;
-                if (m && X == x[m - 1] && Y == y[m - 1]) continue;
-                x[m] = X;
-                y[m] = Y;
-                m++;
-            } // clockwise
-        else
-            for (int i = n - 1; i >= 0; i--) {
-                float X = p[i]->sx, Y = p[i]->sy;
-                if (m && X == x[m - 1] && Y == y[m - 1]) continue;
-                x[m] = X;
-                y[m] = Y;
-                m++;
-            }
-        while (m > 1 && x[m - 1] == x[0] && y[m - 1] == y[0]) m--;
-        if (m < 2) return;
-        for (int i = 0; i + 1 < m; i++) d[i] = sign_of(y[i + 1] - y[i]);
-        d[m - 1] = sign_of(y[0] - y[m - 1]);
-        s32 in = d[m - 1];
-        for (int i = 0; i < m; i++) {
-            s32 out = d[i];
-            float X = x[i], Y = y[i];
-            if (in && out)
-                TURN(X, Y, in, out);
-            else if (in > 0)
-                PUT(X + gx, Y + gy);
-            else if (in < 0)
-                PUT(X - gx, Y - gy);
-            else if (out > 0)
-                PUT(X + gx, Y - gy);
-            else if (out < 0)
-                PUT(X - gx, Y + gy);
-            in = out;
-        }
-    }
-done:
-    n = o - v;
-    if (lo[0] < gx) n = trim(v, n, 0, 0, 0);
-    if (hi[0] > S.w - gx && n) n = trim(v, n, 0, S.w, 1);
-    if (lo[1] < gy && n) n = trim(v, n, 1, 0, 0);
-    if (hi[1] > S.h - gy && n) n = trim(v, n, 1, S.h, 1);
-    if (n < 3) return;
-    int b = bucket(depth);
-    GFan *f = &geo_fan[geo_nf];
-    f->v = geo_nv;
-    f->n = n;
-    f->col = col;
-    f->a = alpha;
-    f->next = 0xffff;
-    GAt *h = &geo_at[b];
-    if (h->first == 0xffff)
-        h->first = geo_nf;
-    else
-        geo_fan[h->last].next = geo_nf;
-    h->last = geo_nf;
-    geo_nf++;
-    geo_nv += n;
-}
 // A shape's colour number, up to four darker or three lighter by the way it faces.
 INL u32 shade(const Poly *q, int sh) {
     if (!(q->how & SHADED)) return q->col;
@@ -689,34 +1099,69 @@ INL u32 shade(const Poly *q, int sh) {
 }
 // The distance a shape is sorted by. The game marks roads and lines so that they come before what stands on them.
 INL s32 distance(int how, float least, float most, float mean) {
-    switch (how >> 4) {
-    case 0: return (s32)mean;
-    case 1: return (s32)least;
-    case 4: return (s32)most + 0x100000;
-    case 3: return (s32)most + 0x180000;
-    case 5: return (s32)most + 0x240000;
-    default: return (s32)most;
-    }
+    static const s32 on[8] = {0, 0, 0, 0x180000, 0x100000, 0x240000};
+    int k = how >> 4;
+    if (k == 0) return (s32)mean;
+    if (k == 1) return (s32)least;
+    return (s32)most + on[k & 7];
 }
 #define BATCH 8
 static const void *list[BATCH * 5];
+enum { OVER = 15, AWAY = 16, UNSEEN = 32 }; // (vec_shapes' flags)
 static float rec[BATCH * 12] __attribute__((aligned(16))), K[44] __attribute__((aligned(16))),
-    KN[4] __attribute__((aligned(16)));
-static float sign;
+    KN[24] __attribute__((aligned(16)));
 static u32 alpha[2];
 NI static void batch(int n) { // shapes wholly in front
     shapes3(list, rec, n, KN);
+    if (geo_nf > GEO_FAN - BATCH || geo_nv > GEO_VTX - BATCH * 12 - 24) return;
+    PVtx *v = geo_v + geo_nv;
+    int i = geo_nf;
+    const u32 *colour = paint;
+    claim(v, BATCH * 12 + 12); // (8 each; 12 where the screen's edges cut)
     const void *const *l = list;
-    const float *r = rec;
-    for (; n; n--, l += 5, r += 12) {
-        if (r[5] - r[1] < S.least) continue; // less than half a dot high: nothing to see (most of what is far off)
+    for (const float *r = rec, *end = r + n * 12; r < end; l += 5, r += 12) {
         const Poly *q = l[4];
-        int how = q->how, sh;
-        if (how & ONE_SIDED && r[8] * sign > S.turn) continue;
-        memcpy(&sh, &r[3], 4);
-        shape((const Corner *const *)l, how & TRI ? 3 : 4, shade(q, sh), alpha[how / CLEAR & 1],
-              distance(how, r[2], r[6], how & TRI ? r[10] * (1 / 3.f) : r[11] * .25f), r[9], r, r + 4);
+        int how = q->how, fl, m;
+        memcpy(&fl, &r[7], 4);
+        if (fl & (how & ONE_SIDED ? UNSEEN * 7 | AWAY : UNSEEN * 7)) continue;
+        int sh = 0;
+        if (how & SHADED) {
+            memcpy(&sh, &r[3], 4);
+            if (sh < -4) sh = -4;
+            if (sh > 3) sh = 3;
+        }
+        u32 c = colour[q->col + sh & 255];
+        if (!c) continue;
+        c = c & 0xffffff | alpha[how / CLEAR & 1];
+        float turn = r[9], z;
+        if (UNLIKELY(nlamp && r[2] < lamp_z)) {
+            geo_nf = i;
+            geo_nv = v - geo_v;
+            int tri = how & TRI;
+            m = lit_shape((const Corner *const *)l, tri ? 3 : 4, q->col + sh & 255, c & 0xff000000,
+                          distance(how, r[2], r[6], tri ? r[10] * (1 / 3.f) : r[11] * .25f), turn);
+            i = geo_nf;
+            v = geo_v + geo_nv;
+            if (geo_nf > GEO_FAN - BATCH || geo_nv > GEO_VTX - BATCH * 12 - 24) return;
+            claim(v, BATCH * 12 + 12);
+            if (m) continue;
+        }
+        const float *k = KE[turn < 0];
+        if (how & TRI) {
+            m = edges3(l, v, c, k) == 0x40400000 ? 6 : outline(v, (const Corner *const *)l, 3, c, turn);
+            z = r[10] * (1 / 3.f);
+        } else {
+            m = edges4(l, v, c, k) == 0x40800000 ? 8
+                                                 : outline(v, (const Corner *const *)l, 4, c, turn); // (4 as a float)
+            z = r[11] * .25f;
+        }
+        if (UNLIKELY(fl & OVER)) m = cut_off(v, m, fl);
+        if (UNLIKELY(m < 3)) continue;
+        note(i++, v, m, distance(how, r[2], r[6], z), c);
+        v += m;
     }
+    geo_nf = i;
+    geo_nv = v - geo_v;
 }
 NI static void through(const Kit *k, const Poly *q, const float *m,
                        float s) { // one that reaches behind the glass: what is nearer goes
@@ -763,9 +1208,36 @@ NI static void through(const Kit *k, const Poly *q, const float *m,
             if (c[a] > hi[a]) hi[a] = c[a];
         }
     }
-    if (q->how & ONE_SIDED && turn * sign > S.turn || hi[1] - lo[1] < S.least) return;
-    shape(u, nu, shade(q, (int)floorf(q->n[0] * KN[1] + q->n[1] * KN[2] + q->n[2] * KN[3])), alpha[q->how / CLEAR & 1],
-          distance(q->how, lo[2], hi[2], sum / nu), turn, lo, hi);
+    if (q->how & ONE_SIDED && turn * KN[17] > KN[18] || hi[1] - lo[1] < KN[16] || hi[0] <= 0 || lo[0] >= KN[6] ||
+        hi[1] <= -KN[5] || lo[1] >= KN[7])
+        return;
+    int col = shade(q, (int)floorf(q->n[0] * KN[1] + q->n[1] * KN[2] + q->n[2] * KN[3]));
+    u32 c = paint[col];
+    if (!c || geo_nf >= GEO_FAN || geo_nv > GEO_VTX - 32) return;
+    c = c & 0xffffff | alpha[q->how / CLEAR & 1];
+    if (nlamp && lo[2] < lamp_z) { // in pieces of three or four corners
+        s32 dist = distance(q->how, lo[2], hi[2], sum / nu);
+        for (int k = 1; k + 1 < nu; k += 2) {
+            const Corner *w[4] = {u[0], u[k], u[k + 1], u[k + 2 < nu ? k + 2 : 0]};
+            int n = k + 2 < nu ? 4 : 3;
+            if (lit_shape(w, n, col, c & 0xff000000, dist, turn)) continue;
+            if (geo_nf >= GEO_FAN || geo_nv > GEO_VTX - 32) return;
+            PVtx *v = geo_v + geo_nv;
+            claim(v, 24);
+            int len = cut_off(v, outline(v, w, n, c, turn), 15);
+            if (len < 3) continue;
+            note(geo_nf++, v, len, dist, c);
+            geo_nv += len;
+        }
+        return;
+    }
+    PVtx *v = geo_v + geo_nv;
+    claim(v, 24);
+    int len = cut_off(v, outline(v, u, nu, c, turn),
+                      (lo[0] < S.gx) | (lo[1] < S.gy) << 1 | (hi[0] > KN[10]) << 2 | (hi[1] > KN[11]) << 3);
+    if (len < 3) return;
+    note(geo_nf++, v, len, distance(q->how, lo[2], hi[2], sum / nu), c);
+    geo_nv += len;
 }
 static float edge_l, edge_t, edge_b, len_l, len_t,
     len_b; // the sides of the view: x = z * edge...; and how long such a side's normal is
@@ -814,12 +1286,12 @@ NI static void model(const Scene *c, const Mod *o, const float *m) {
             return; // out of view: not looked into
     }
     corners(k->v, tv, (k->nv + 3) >> 2, K);
-    alpha[0] = 255 * (16 - o->fade) >> 4;
-    alpha[1] = 128 * (16 - o->fade) >> 4;
-    sign = c->mirror ? -1 : 1;
+    alpha[0] = (255 * (16 - o->fade) >> 4) << 24;
+    alpha[1] = (128 * (16 - o->fade) >> 4) << 24;
     int n = 0;
     const void **l = list;
     for (const Poly *q = k->p, *e = q + k->np; q < e; q++) {
+        if (!((uintptr_t)q & 63)) LINE_ASK(q + 8);
         const Corner *c0 = (const Corner *)((const u8 *)tv + q->i[0]), *c1 = (const Corner *)((const u8 *)tv + q->i[1]),
                      *c2 = (const Corner *)((const u8 *)tv + q->i[2]), *c3 = (const Corner *)((const u8 *)tv + q->i[3]);
         u32 a0 = c0->c, a1 = c1->c, a2 = c2->c, a3 = c3->c;
@@ -840,28 +1312,10 @@ NI static void model(const Scene *c, const Mod *o, const float *m) {
     if (n) batch(n);
 }
 
-// ---- shapes over the shapes. (A metre is 1000 of the models' units, the ground is at height 0.)
-#define CAR 0x600ca30u
-PVtx geo_lv[GEO_LIT];
-GLit geo_lit[4];
-int geo_nl, geo_lamps;
-static int lit_n;
-int lamps_can(void) { return opt_time == NIGHT && m8(ram68, 0xc8c9) == 2; }
-static const float *car;
+// ---- the lamps themselves: triangles added to the picture once their car is drawn
 static float shine[3];
-static int spot(GVtx *o, float x, float y, float z,
-                float level) { // a point of the car's space on the screen (o->z: how bright)
-    float X = car[0] * x + car[1] * y + car[2] * z + car[3], Y = car[4] * x + car[5] * y + car[6] * z + car[7],
-          Z = car[8] * x + car[9] * y + car[10] * z + car[11];
-    if (Z < 8192) return 0;
-    float q = focal / Z;
-    o->x = (X * q + 160) * G->sx;
-    o->y = (113 - Y * q - G->y0) * G->sy;
-    o->z = level;
-    return 1;
-}
-static void lit(const GVtx *p, int n) {
-    GVtx v[24];
+static void lit(const PVtx *p, int n) { // (z: how bright)
+    PVtx v[24];
     memcpy(v, p, n * sizeof *v);
     n = trim(v, n, 0, 0, 0);
     if (n) n = trim(v, n, 0, G->w, 1);
@@ -869,7 +1323,7 @@ static void lit(const GVtx *p, int n) {
     if (n) n = trim(v, n, 1, G->h, 1);
     for (int i = 2; i < n && lit_n + 3 <= GEO_LIT; i++)
         for (int k = 0; k < 3; k++) {
-            const GVtx *q = &v[k ? i - 2 + k : 0];
+            const PVtx *q = &v[k ? i - 2 + k : 0];
             PVtx *o = &geo_lv[lit_n++];
             o->x = q->x;
             o->y = q->y;
@@ -877,106 +1331,117 @@ static void lit(const GVtx *p, int n) {
             o->c = (u32)(shine[0] * q->z) | (u32)(shine[1] * q->z) << 8 | (u32)(shine[2] * q->z) << 16 | 0xff000000;
         }
 }
-static void lit_end(int b, int from, int mul) {
-    if (lit_n > from) geo_lit[geo_nl++] = (GLit){b, from, lit_n - from, mul};
+static int spot(const Lamp *L, PVtx *o, float x, float y, float z,
+                float level) { // a point of the car's space on the screen
+    const float *m = L->m;
+    float X = m[0] * x + m[1] * y + m[2] * z + m[3], Y = m[4] * x + m[5] * y + m[6] * z + m[7],
+          Z = m[8] * x + m[9] * y + m[10] * z + m[11];
+    if (Z < .3f) return 0;
+    float q = 1 / Z;
+    o->x = X * S.fx * q + S.ox;
+    o->y = S.oy - Y * S.fy * q;
+    o->z = level;
+    return 1;
 }
-static void halo(float x, float y, float z, float r, float level) {
-    GVtx c, v[3];
-    if (level <= 0 || !spot(&c, x, y, z, level)) return;
-    float Z = car[8] * x + car[9] * y + car[10] * z + car[11], R = r * 64 * focal / Z;
-    if (R > 60) R = 60;
-    for (int i = 0; i < 14; i++) {
-        float a = i * (6.2831853f / 14), e = (i + 1) * (6.2831853f / 14);
+static void halo(const Lamp *L, float x, float y, float z, float r, float level, float red, float green, float blue) {
+    PVtx c, v[3];
+    if (level <= 0 || !spot(L, &c, x, y, z, level > 1 ? 1 : level)) return;
+    float Z = L->m[8] * x + L->m[9] * y + L->m[10] * z + L->m[11], R = r * S.fx / Z, k = S.fy / S.fx;
+    float most = 60 * G->sx, least = 1.2f * G->sx;
+    if (R > most) R = most;
+    if (R < least) R = least;
+    shine[0] = red;
+    shine[1] = green;
+    shine[2] = blue;
+    int n = R > 12 * G->sx ? 14 : 8;
+    static const float co[2][15] = {{1, .7071068f, 0, -.7071068f, -1, -.7071068f, 0, .7071068f, 1},
+                                    {1, .9009689f, .6234898f, .2225209f, -.2225209f, -.6234898f, -.9009689f, -1,
+                                     -.9009689f, -.6234898f, -.2225209f, .2225209f, .6234898f, .9009689f, 1}},
+                       si[2][15] = {{0, .7071068f, 1, .7071068f, 0, -.7071068f, -1, -.7071068f, 0},
+                                    {0, .4338837f, .7818315f, .9749279f, .9749279f, .7818315f, .4338837f, 0, -.4338837f,
+                                     -.7818315f, -.9749279f, -.9749279f, -.7818315f, -.4338837f, 0}};
+    int w = n == 14;
+    for (int i = 0; i < n; i++) {
         v[0] = c;
-        v[1] = (GVtx){c.x + cosf(a) * R * G->sx, c.y + sinf(a) * R * G->sy, 0};
-        v[2] = (GVtx){c.x + cosf(e) * R * G->sx, c.y + sinf(e) * R * G->sy, 0};
+        v[1] = (PVtx){0, c.x + co[w][i] * R, c.y + si[w][i] * R * k, 0};
+        v[2] = (PVtx){0, c.x + co[w][i + 1] * R, c.y + si[w][i + 1] * R * k, 0};
         lit(v, 3);
     }
 }
-static float beam(float x, float z) {
-    float sum = 0, w = 1 + .27f * z, far = 1 - z / 120;
-    for (int k = -1; k <= 1; k += 2) {
-        float d = (x - .8f * k) / w;
-        d = 1 - d * d;
-        if (d > 0) sum += d * d;
-    }
-    sum *= far * sqrtf(far) * (z < 3 ? .35f + z * .217f : 1);
-    return sum > 1 ? 1 : sum;
-}
-static void lamps(const Scene *b, float (*mm)[12]) {
+static void lamps(void) {
     geo_nl = lit_n = 0;
-    if (!geo_lamps || !lamps_can()) return;
-    int k = 0;
-    while (k < b->nm && b->m[k].slot != CAR) k++;
-    if (k == b->nm) return;
-    static float m[12];
-    memcpy(m, mm[k], sizeof m);
-    for (int i = 0; i < 12; i++)
-        if (i % 4 != 3) m[i] *= 64;
-    car = m;
-    float reach = fabsf(m[10]) * 2300 + fabsf(m[8]) * 1000, d = sqrtf(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]) * 64,
-          see = d > 0 ? (m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / d
-                      : 1; // 1: right behind the car, -1: right in front
-    // on the ground ahead: under the car, over everything further on
-    enum { ROWS_ = 11, COLS = 11 };
-    static const float row[ROWS_] = {.1f, 1.5f, 4, 8, 14, 22, 32, 45, 63, 87, 120};
-    static GVtx v[ROWS_][COLS];
-    static u8 ok[ROWS_][COLS];
-    int from = 0;
-    shine[0] = 232;
-    shine[1] = 176;
-    shine[2] = 58;
-    for (int r = 0; r < ROWS_; r++)
-        for (int c = 0; c < COLS; c++) {
-            float z = row[r], x = (c - (COLS - 1) / 2) * (1.85f + .275f * z) / ((COLS - 1) / 2);
-            ok[r][c] = spot(&v[r][c], x * 1000, 0, 2250 + z * 1000, beam(x, z));
-        }
-    for (int r = 0; r + 1 < ROWS_; r++)
-        for (int c = 0; c + 1 < COLS; c++)
-            if (ok[r][c] && ok[r][c + 1] && ok[r + 1][c] && ok[r + 1][c + 1]) {
-                GVtx q[4] = {v[r][c], v[r][c + 1], v[r + 1][c + 1], v[r + 1][c]};
-                if (q[0].z + q[1].z + q[2].z + q[3].z > .01f) lit(q, 4);
+    for (int i = nlamp - 1; i >= 0; i--) { // (far to near, as the shapes)
+        const Lamp *L = &lamp[i];
+        const float *m = L->m;
+        int from = lit_n;
+        float d = sqrtf(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]),
+              see = d > .1f ? (m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / d : 1;
+        float out = (d - 1.7f); // (from inside it: none)
+        if (out > 1) out = 1;
+        if (out <= 0) continue;
+        if (see > .05f) { // its back is towards the camera
+            float s = see * 1.4f, b = L->brake, base = L->on ? .6f : 0;
+            if (s > 1) s = 1;
+            s *= out;
+            if (base + b < .05f) continue;
+            static const float tail_[4][2] = {{.906f, .555f}, {.463f, .523f}, {.529f, .461f}, {.910f, .461f}};
+            PVtx q[4];
+            for (int k = -1; k <= 1; k += 2) {
+                int n = 0;
+                shine[0] = 255;
+                shine[1] = 40 + 60 * b;
+                shine[2] = 24 + 30 * b;
+                float lv = s * (L->on ? .85f + .15f * b : b);
+                for (int j = 0; j < 4; j++) n += spot(L, &q[j], k * tail_[j][0], tail_[j][1], TAIL + .1f, lv);
+                if (n == 4 && d < 60) lit(q, 4);
+                halo(L, k * .69f, .508f, TAIL + .1f, .5f + .2f * b, s * (base + b) * .62f, 200, 20, 11);
+                if (b > 0) halo(L, k * .69f, .508f, TAIL + .1f, .2f, s * b * .7f, 230, 90, 60);
             }
-    lit_end(bucket((s32)(m[11] + reach + 0x4000)), from, 2);
-    from = lit_n;
-    float out = (d / 64 - 110000) / 60000;
-    if (out > 1) out = 1;
-    if (out <= 0) return;
-    if (see > .05f) {
-        float s = see * 1.4f;
-        if (s > 1) s = 1;
-        s *= out;
-        static const s16 tail_[4][2] = {{906, 555}, {463, 523}, {529, 461}, {910, 461}};
-        GVtx q[4];
-        for (int k = -1; k <= 1; k += 2) {
-            int n = 0;
-            shine[0] = 255;
-            shine[1] = 40;
-            shine[2] = 24;
-            for (int i = 0; i < 4; i++) n += spot(&q[i], k * tail_[i][0], tail_[i][1], -1845, s);
-            if (n == 4) lit(q, 4);
-            shine[0] = 190;
-            shine[1] = 18;
-            shine[2] = 10;
-            halo(k * 690, 508, -1850, 520, s * .6f);
+        } else if (see < -.05f && L->on) {
+            float s = -see * 1.6f, dazzle = see < -.8f ? (-see - .8f) * 5 : 0;
+            if (s > 1) s = 1;
+            s *= out;
+            for (int k = -1; k <= 1; k += 2) {
+                halo(L, k * .79f, .33f, NOSE - .1f, .9f + .8f * dazzle, s * .45f, 235, 215, 165);
+                halo(L, k * .79f, .33f, NOSE - .1f, .22f, s, 255, 246, 220);
+            }
         }
-    } else if (see < -.05f) {
-        float s = -see * 1.6f;
-        if (s > 1) s = 1;
-        s *= out;
-        shine[0] = 255;
-        shine[1] = 240;
-        shine[2] = 190;
-        for (int k = -1; k <= 1; k += 2) halo(k * 790, 330, 1850, 230, s), halo(k * 790, 330, 1850, 1000, s * .55f);
+        if (lit_n > from && geo_nl < GEO_LITS) {
+            float reach = fabsf(m[10]) * 2.3f + fabsf(m[8]) + .13f;
+            s32 z = (s32)((m[11] - reach) * 64000);
+            int b = bucket(z < 0 ? 0 : z);
+            if (geo_nl && geo_lit[geo_nl - 1].b < b) b = geo_lit[geo_nl - 1].b;
+            geo_lit[geo_nl++] = (GLit){b, from, lit_n - from, 0};
+        }
     }
-    s32 z = (s32)(m[11] - reach - 0x2000);
-    lit_end(bucket(z < 0 ? 0 : z), from, 0);
+}
+// The fans far to near, those as far as each other in the order they came: a radix sort, twice six bits.
+static void order(void) {
+    static u32 half[GEO_FAN];
+    u16 low[64] = {0}, high[64] = {0};
+    const u16 *key = geo_key, *end = key + geo_nf;
+    for (const u16 *k = key; k < end; k++) low[*k & 63]++, high[*k >> 6 & 63]++;
+    for (int i = 0, a = 0, b = 0; i < 64; i++) {
+        int c = low[i], d = high[i];
+        low[i] = a, high[i] = b;
+        a += c, b += d;
+    }
+    u32 n = 0;
+    for (const u16 *k = key; k < end; k++) {
+        u16 *at = &low[*k & 63];
+        half[(*at)++] = n++ | (u32)*k << 16;
+    }
+    for (const u32 *k = half, *e = k + n; k < e; k++) {
+        u16 *at = &high[*k >> 22 & 63];
+        geo_order[(*at)++] = (u16)*k;
+    }
 }
 // Everything solid in a race's picture, t of the way from the step before (0) to this one (1), into geo_v, geo_fan
-// and geo_at.
-void geo_build(float t, const GView *g) {
-    geo_nf = geo_nv = 0;
-    memset(geo_at, 0xff, sizeof geo_at);
+// and geo_order.
+void geo_build(float t, const GView *g, const u32 *colours) {
+    geo_nf = geo_nv = geo_smooth = 0;
+    fresh = (u8 *)geo_v;
+    paint = colours;
     if (!cur) return;
     G = g;
     Scene *b = cur, *a = prev;
@@ -996,12 +1461,34 @@ void geo_build(float t, const GView *g) {
     S.oy = (113 - g->y0) * g->sy;
     S.gx = .5f * g->sx;
     S.gy = .5f * g->sy;
+    KE[0][0] = S.gx;
+    KE[1][0] = -S.gx;
+    KE[0][1] = KE[1][1] = S.gy * .5f;
     S.w = g->w;
     S.h = g->h;
-    S.least = .499f * g->sy;
-    S.turn = -.5f * g->sx * g->sy;
-    S.y0 = (16 - g->y0) * g->sy;
-    S.y1 = (208 - g->y0) * g->sy;
+    {
+        const float k[20] = {0,
+                             (g->y0 - 16) * g->sy,
+                             g->w,
+                             (208 - g->y0) * g->sy,
+                             -S.gx,
+                             -S.gy,
+                             g->w - S.gx,
+                             g->h - S.gy,
+                             1,
+                             2,
+                             4,
+                             8,
+                             .499f * g->sy,
+                             b->mirror ? -1 : 1,
+                             -.5f * g->sx * g->sy,
+                             0,
+                             1,
+                             32,
+                             32,
+                             16}; // (as vec_shapes has them)
+        memcpy(KN + 4, k, sizeof k);
+    }
     k_for = 0;
     edge_l = 161 / focal;
     edge_t = 98 / focal;
@@ -1018,10 +1505,15 @@ void geo_build(float t, const GView *g) {
         const float *p = a->m[b->m[i].from].m;
         for (int k = 0; k < 12; k++) mm[i][k] = b->m[i].spin && k % 4 != 3 ? n[k] : p[k] + (n[k] - p[k]) * t;
     }
+    lamps_find(b, mm);
     for (int cpu = 1; cpu >= 0; cpu--)
         for (int i = 0; i < b->n; i++)
-            if (b->o[i].cpu == cpu) model(b, &b->o[i], mm[b->o[i].mtx]); // (the slave's first within a distance)
-    lamps(b, mm);
+            if (b->o[i].cpu == cpu) { // (the slave's first within a distance)
+                owner = nlamp ? owner_of(b->m[b->o[i].mtx].slot) : 0;
+                model(b, &b->o[i], mm[b->o[i].mtx]);
+            }
+    order();
+    lamps();
 }
 
 #ifdef VR_DEBUG

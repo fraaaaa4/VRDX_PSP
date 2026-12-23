@@ -4,7 +4,7 @@
 G := $(wildcard gen/*.c)
 S := src/hw.c src/run.c src/vdp.c src/md.c src/sound.c src/extra.c src/poly.c src/geo.c src/vec_c.c src/style.c src/host.c
 O := $(patsubst %.c,build-pc/%.o,$(notdir $(G) $(S)))
-CF := -DVR_DEBUG -O1 -g -w -fno-strict-aliasing -Isrc -Igen
+CF := -DVR_DEBUG -DSIM=1 -O1 -g -w -fno-strict-aliasing -Isrc -Igen
 vrhost: $(O)
 	gcc -g -o $@ $^ -lm
 build-pc/%.o: gen/%.c src/*.h

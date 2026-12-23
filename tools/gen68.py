@@ -407,8 +407,33 @@ def flows():
         ch = s0 != (livein, retlive, indret)
 
 
-# Functions written by hand in src/style.c; the translated ones stay beside them as gen_xxxxx.
-OWN = {0xE35A, 0xE3B4, 0x135C4, 0x137C0}
+# Functions written by hand in src/style.c and src/hw.c; the translated ones stay beside them as gen_xxxxx.
+OWN = {0xE35A, 0xE3B4, 0x135C4, 0x137C0, 0x188EC}
+
+
+# The original unrolls its copies: up to 128 times the same instruction, or a few of them. As loops again: the PSP's
+# instruction cache is small, and a line of it is read from memory for every four or so.
+def rolled(o):
+    plain = lambda s: s.startswith("  {") and "goto" not in s and "return" not in s and "POLL" not in s
+    r, i = [], 0
+    while i < len(o):
+        best = None
+        for p in (1, 2, 3, 4, 6, 8):
+            if i + p * 4 > len(o) or not all(plain(s) for s in o[i : i + p]):
+                continue
+            n = 1
+            while o[i + n * p : i + (n + 1) * p] == o[i : i + p]:
+                n += 1
+            if n >= 4 and n * p >= 8 and (best is None or n * p > best[0] * best[1]):
+                best = (n, p)
+        if best:
+            n, p = best
+            r += ["  for (int n_ = 0; n_ < %d; n_++) {" % n] + o[i : i + p] + ["  }"]
+            i += n * p
+        else:
+            r.append(o[i])
+            i += 1
+    return r
 
 
 def emit(f):
@@ -472,7 +497,7 @@ def emit(f):
             elif n + 1 >= len(addrs) or addrs[n + 1] != nxt:
                 o.append("  goto L%05x;" % nxt)
                 f.labels.add(nxt)
-    return o + ["}"]
+    return rolled(o) + ["}"]
 
 
 if OUT != "-":

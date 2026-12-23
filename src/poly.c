@@ -38,19 +38,31 @@ static struct {
     u32 ptr, first, last;
 } tab[NTAB];
 static int ntab;
+static u16 head[256], chain[NTAB]; // tab by address: the first one's number + 1, then the next
+INL u32 slot(u32 p) { return (p >> 2 ^ p >> 9 ^ p >> 15) & 255; }
+INL int find(u32 p) { // its number; -1: not there
+    int k = head[slot(p)];
+    while (k && tab[k - 1].ptr != p) k = chain[k - 1];
+    return k - 1;
+}
 void geo_fades(const u32 *p, int n) { // once a picture: all the stretches in it
     int fresh = 0;
     for (int i = 0; i < n; i++) {
-        int k = 0;
-        while (k < ntab && tab[k].ptr != p[i]) k++;
-        if (k == ntab) {
+        int k = find(p[i]);
+        if (k < 0) {
             if (ntab < NTAB)
-                ntab++;
-            else {
+                k = ntab++;
+            else { // (the one not seen for longest makes room)
                 k = 0;
                 for (int j = 1; j < NTAB; j++)
                     if ((s32)(tab[j].last - tab[k].last) < 0) k = j;
+                u16 *q = &head[slot(tab[k].ptr)];
+                while (*q != k + 1) q = &chain[*q - 1];
+                *q = chain[k];
             }
+            u16 *h = &head[slot(p[i])];
+            chain[k] = *h;
+            *h = k + 1;
             tab[k].ptr = p[i];
             tab[k].last = pics - 2;
         }
@@ -67,13 +79,10 @@ void geo_fades(const u32 *p, int n) { // once a picture: all the stretches in it
 // How see-through a stretch of the course still is: 0 there, 15 just come into view.
 u32 geo_fade(u32 p) {
     if (nofade()) return 0;
-    for (int k = 0; k < ntab; k++)
-        if (tab[k].ptr == p) {
-            if (tab[k].last != pics) return 0;
-            u32 d = frames - tab[k].first;
-            return d >= FADE_FIELDS ? 0 : (FADE_FIELDS - 1 - d) * 15 / FADE_FIELDS + 1;
-        }
-    return 0;
+    int k = find(p);
+    if (k < 0 || tab[k].last != pics) return 0;
+    u32 d = frames - tab[k].first;
+    return d >= FADE_FIELDS ? 0 : (FADE_FIELDS - 1 - d) * 15 / FADE_FIELDS + 1;
 }
 
 int geo_take(SH2 *s);

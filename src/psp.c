@@ -110,7 +110,13 @@ static void next_blank(void) {
     u32 v = vbl;
     while (vbl == v) sceDisplayWaitVblankStart();
 }
-void on_flip(void) { ge_wait(); } // the frame on the screen is about to become the one the game draws in
+// The frame on the screen is about to become the one the game draws in: a picture that is still being made from it has
+// to be finished first. (A race's has copies of all it needs.)
+static u32 flips;
+void on_flip(void) {
+    if (!was_race) ge_wait();
+    flips++;
+}
 static void ge_init(void) {
     sceKernelDcacheWritebackInvalidateAll(); // (the list is written past the cache from here on)
     sceGuInit();
@@ -281,15 +287,63 @@ static void strips_f(int u0, int v0, int w, int h, float x0, float y0, float sx,
     }
     sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_VERTEX_32BITF | GU_TRANSFORM_2D, n * 2, 0, v);
 }
-static void x_words(const u8 *fb, int top, int lines, float sy) { // the frame buffer by its line table, as x_layer
-    sceGuTexImage(0, 512, 256, 512, fb);
+// The words over a race (a quarter of the screen at most) are copied out of the frame buffer, so that the game can go
+// on with it while the chip draws; and only the pieces that hold something are drawn.
+static u8 __attribute__((aligned(64))) words_pic[256 * 512];
+static u16 words_in[256]; // the pieces of 32 dots in each line, as fb_mark
+static void words_copy(int b) {
+    static u32 had = ~0u;
+    if (had == flips) return;
+    had = flips;
+    for (int l = 1; l < 256; l++) {
+        u32 m = fb_mark[b][l], old = words_in[l];
+        if (!(m | old)) continue;
+        words_in[l] = m;
+        const u32a *s = (const u32a *)(fbuf[b] + l * 512);
+        u32a *d = (u32a *)(words_pic + l * 512);
+        for (u32 k = m | old; k; k >>= 1, m >>= 1, s += 8, d += 8) {
+            if (!(k & 1)) continue;
+            if (m & 1)
+                d[0] = s[0], d[1] = s[1], d[2] = s[2], d[3] = s[3], d[4] = s[4], d[5] = s[5], d[6] = s[6], d[7] = s[7];
+            else
+                d[0] = d[1] = d[2] = d[3] = d[4] = d[5] = d[6] = d[7] = 0;
+        }
+    }
+}
+static void words_piece(int l, int n, float y, float sy) { // n lines from line l of words_pic, to height y
+    enum { BAND = 8 };
+    VtxF *v = sceGuGetMemory((n / BAND + 1) * 5 * 2 * sizeof(VtxF)), *q = v;
+    for (int a = 0; a < n; a += BAND) {
+        int h = a + BAND > n ? n - a : BAND;
+        u32 m = 0;
+        for (int i = l + a - 1; i <= l + a + h; i++)
+            m |= i < 256 ? words_in[i] : 0; // (a dot's soft edge reaches into the next line)
+        m &= 0x3ff;
+        for (int x = 0; m >> x; x++) {
+            if (!(m >> x & 1)) continue;
+            int e = x;
+            while (m >> e & 1) e++;
+            float u0 = x ? x * 32 - 1 : 0, u1 = e < 10 ? e * 32 + 1 : 320;
+            *q++ = (VtxF){(u16)u0, (u16)(l + a), u0 * 1.5f, y + a * sy, 0};
+            *q++ = (VtxF){(u16)u1, (u16)(l + a + h), u1 * 1.5f, y + (a + h) * sy, 0};
+            x = e;
+        }
+    }
+    if (q > v) sceGuDrawArray(GU_SPRITES, GU_TEXTURE_16BIT | GU_VERTEX_32BITF | GU_TRANSFORM_2D, q - v, 0, v);
+}
+static void x_words(const u8 *fb, int top, int lines,
+                    float sy) { // words_pic by the frame buffer's line table, as x_layer
+    sceGuTexImage(0, 512, 256, 512, words_pic);
     int y = top, end = top + lines;
     while (y < end) {
         u32 a = (fb[y * 2] << 8 | fb[y * 2 + 1]) * 2 + (vdp32[1] & 1);
         int n = 1;
         while (y + n < end && (u32)((fb[(y + n) * 2] << 8 | fb[(y + n) * 2 + 1]) * 2 + (vdp32[1] & 1)) == a + n * 512u)
             n++;
-        strips_f(a & 511, a >> 9, (a & 511) <= 192 ? 320 : 512 - (a & 511), n, 0, (y - top) * sy, 1.5f, n * sy);
+        if (a & 511)
+            strips_f(a & 511, a >> 9, (a & 511) <= 192 ? 320 : 512 - (a & 511), n, 0, (y - top) * sy, 1.5f, n * sy);
+        else
+            words_piece(a >> 9, n, (y - top) * sy, sy);
         y += n;
     }
 }
@@ -355,6 +409,45 @@ static int lits(int k, int b) { // geo_lit, over what is further than bucket b
     sceGuShadeModel(GU_FLAT);
     return k;
 }
+// The solid shapes as lists of the chip's own commands: a new one starts where something lies over the shapes so far.
+enum { GE_VADDR = 1, GE_PRIM = 4, GE_RET = 11, GE_BASE = 16, GE_VTYPE = 18, GE_BLEND = 33, GE_SHADE = 80 };
+static u32 __attribute__((aligned(64))) fan_list[GEO_FAN * 3 + 256];
+static u32 *part[GEO_LITS + 2];
+static int parts;
+static void fans(void) {
+    u32 *o = fan_list;
+    u8 *line = (u8 *)o;
+    const u16 *k = geo_order, *end = k + geo_nf;
+    parts = 0;
+    for (int l = 0; parts < GEO_LITS + 2; l++) {
+        int last = l < geo_nl ? GEO_BUCKET - 1 - geo_lit[l].b : GEO_BUCKET; // (as geo_key: near is more)
+        part[parts++] = o;
+#define ROOM()                                                                                                         \
+    for (; line < (u8 *)(o + 8); line += 64) LINE_NEW(line)
+        ROOM();
+        *o++ = GE_BASE << 24 | ((u32)geo_v >> 8 & 0xf0000);
+        *o++ = GE_VTYPE << 24 | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D;
+        *o++ = GE_BLEND << 24;
+        *o++ = GE_SHADE << 24 | geo_smooth;
+        u32 thin = 0;
+        for (; k < end; k++) {
+            u32 key = geo_key[*k];
+            if ((int)(key & 0xfff) > last) break;
+            ROOM();
+            if ((key & GEO_THIN) != thin) { // (nearly all are whole: the chip fills those without reading the picture)
+                thin = key & GEO_THIN;
+                *o++ = GE_BLEND << 24 | thin >> 15;
+            }
+            o[0] = geo_fan[*k].v;
+            o[1] = geo_fan[*k].n;
+            o += 2;
+        }
+        *o++ = GE_BLEND << 24 | 1;
+        *o++ = GE_SHADE << 24;
+        *o++ = GE_RET << 24;
+        if (l >= geo_nl) break;
+    }
+}
 // A race's picture: sky, solid shapes far to near, flat shapes, then the frame buffer's own words on top.
 static void shapes(int k, const u8 *fb, int cut, u32 bg) {
     int top = cut ? 16 : 0, lines = cut ? 192 : 224, inv = vdp32[0] >> 7 & 1;
@@ -364,11 +457,18 @@ static void shapes(int k, const u8 *fb, int cut, u32 bg) {
     if (!cut) g.h = 208 * g.sy;
     for (int i = 0; i < 256; i++)
         if (!(pals.high[i] & 0x8000)) pals.high[i] = 0;
-    static u16 solid[256];
-    for (int i = 0; i < 256; i++) solid[i] = hour_solid(pal32[i]);
+    static u32 solid[256]; // the 256 colours as the chip takes them; 0: not drawn
+    for (int i = 0; i < 256; i++) {
+        u32 c = hour_solid(pal32[i]);
+        solid[i] = (c >> 15 ^ inv) & 1 ? (c & 31) * 0x21 >> 2 | ((c >> 5 & 31) * 0x21 >> 2) << 8 |
+                                             ((c >> 10 & 31) * 0x21 >> 2) << 16 | 1 << 24
+                                       : 0;
+    }
     for (int i = 0; i < 64; i++) pals.md[i] = hour_sky(pals.md[i]);
     bg = hour_sky(bg);
-    geo_build(t, &g);
+    geo_build(t, &g, solid);
+    fans();
+    words_copy(k);
     int n = poly_build(k, shape_v, shape_n, g.sx, g.sy, top, g.h, inv, t);
     float at = sky_between(t);
     int sk = sky_ready();
@@ -405,36 +505,16 @@ static void shapes(int k, const u8 *fb, int cut, u32 bg) {
     sceGuBlendFunc(GU_ADD, GU_SRC_ALPHA, GU_ONE_MINUS_SRC_ALPHA, 0, 0);
     sceGuDisable(GU_TEXTURE_2D);
     if (!cut) sceGuScissor(0, (int)(16 * g.sy), (int)W, (int)(208 * g.sy));
-    if (geo_nf) { // the solid shapes, far to near: each a place in the corners, a colour, a fan
-        u32 base = (u32)geo_v, last = 0;
-        int first = 1, l = 0, lb = geo_nl ? geo_lit[0].b : -1;
-        for (int b = GEO_BUCKET - 1; b >= 0; b--) {
-            for (u32 i = geo_at[b].first; i != 0xffff; i = geo_fan[i].next) {
-                const GFan *f = &geo_fan[i];
-                u32 c = solid[f->col];
-                if (!((c >> 15 ^ inv) & 1)) continue;
-                c = (c & 31) * 0x21 >> 2 | ((c >> 5 & 31) * 0x21 >> 2) << 8 | ((c >> 10 & 31) * 0x21 >> 2) << 16 |
-                    (u32)f->a << 24;
-                if (first || c != last) {
-                    sceGuSendCommandi(0x55, c & 0xffffff);
-                    if (first || (c ^ last) >> 24) sceGuSendCommandi(0x58, c >> 24);
-                    last = c;
-                }
-                if (first) {
-                    sceGuDrawArray(GU_TRIANGLE_FAN, GU_VERTEX_32BITF | GU_TRANSFORM_2D, f->n, 0, geo_v + f->v);
-                    first = 0;
-                    continue;
-                }
-                sceGuSendCommandi(1, (base + f->v * sizeof(GVtx)) & 0xffffff);
-                sceGuSendCommandi(4, GU_TRIANGLE_FAN << 16 | f->n);
-            }
-            if (b <= lb) {
-                l = lits(l, b);
-                lb = l < geo_nl ? geo_lit[l].b : -1;
-                first = 1;
-            }
-        }
+    if (geo_smooth) { // (light that ends without steps in the screen's 16 bits a dot)
+        static const ScePspIMatrix4 even = {{-4, 0, -3, 1}, {2, -2, 3, -1}, {-3, 1, -4, 0}, {3, -1, 2, -2}};
+        sceGuSetDither(&even);
+        sceGuEnable(GU_DITHER);
     }
+    for (int i = 0, l = 0; i < parts; i++) { // the solid shapes, far to near, and what lies over them
+        sceGuCallList(part[i]);
+        if (l < geo_nl) l = lits(l, geo_lit[l].b);
+    }
+    if (geo_smooth) sceGuDisable(GU_DITHER);
     if (n) { // the flat ones: one fan after the other, the chip goes on from where the last one's corners ended
         sceGuDrawArray(GU_TRIANGLE_FAN, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, shape_n[0], 0, shape_v);
         for (int i = 1; i < n; i++) sceGuSendCommandi(4, GU_TRIANGLE_FAN << 16 | shape_n[i]);
@@ -552,11 +632,9 @@ static int snd_thread(SceSize n, void *a) {
         s16 *o = obuf[k ^= 1];
         u32 have = rw - rr, m = have < 1024 ? have : 1024;
         static s16 l, r;
-        for (u32 i = 0; i < m; i++) {
-            u32 p = (rr + i) & (RING - 1);
-            o[2 * i] = ring[2 * p];
-            o[2 * i + 1] = ring[2 * p + 1];
-        }
+        u32 p = rr & (RING - 1), a = RING - p < m ? RING - p : m;
+        memcpy(o, ring + 2 * p, a * 4);
+        memcpy(o + 2 * a, ring, (m - a) * 4);
         if (m) l = o[2 * m - 2], r = o[2 * m - 1];
         for (u32 i = m; i < 1024; i++) {
             l -= l >> 6;
@@ -717,7 +795,6 @@ static u32 due, t_work, busy_us;
 void on_vblank(void) {
     static u32 t0, f0, d0, worst;
     static int was;
-    sound_field();
     md_sync();
     int p = game_paused() ? 1 + (frames / 12 & 1) : 0;
     if (p != was) was = p, scr_dirty = 1; // (and the chosen row blinks)
@@ -729,25 +806,36 @@ void on_vblank(void) {
         picture(due + 2);
         scr_dirty = 0;
     } // (late: pictures wait before the game does)
+    sound_field(); // (after the picture: the chip is at work meanwhile)
     u32 t = sceKernelGetSystemTimeLow();
     busy_us += t - t_work;
-    {
-        static u32 h0, sum, b0;
-        static int n;
-        sum += busy_us - b0;
-        b0 = busy_us; // the view as long as the PSP keeps up with it: looked at every half second
-        if (++n == 30) {
-            u32 load = sum * 100ull / (t - h0);
-            h0 = t;
-            n = sum = 0;
-            if (load > 93 && load < 200 && geo_ready()) {
+    if (geo_ready()) { // the view is as long as the PSP keeps up with it, field by field with something to spare
+        static u32 w[3], cut_at;
+        static int calm;
+        w[2] = w[1];
+        w[1] = w[0];
+        w[0] = t - t_work;
+        u32 step = w[0] + w[1] + w[2]; // the work of three fields, one step of the game: of 50 ms
+        if (late > 0 || step > 45000) {
+            calm = 0;
+            if (frames - cut_at > 5) { // (the step after next has it)
+                cut_at = frames;
                 if (geo_far > geo_most) geo_far = geo_most;
-                geo_far -= 0x800000;
-                if (geo_far < 0x1c00000) geo_far = 0x1c00000;
-            } else if (load < 80 && geo_far < 0x7000000)
+                geo_far -= late > 0 ? 0x1000000 : 0x600000;
+                if (geo_far < 0x1c00000) {
+                    geo_far = 0x1c00000;
+                    if (geo_cells > 300) geo_cells -= 100;
+                }
+            }
+        } else if (step > 40000)
+            calm = 0;
+        else if (++calm >= 30) {
+            calm = 0;
+            if (geo_cells < 1000)
+                geo_cells += 100;
+            else if (geo_far < 0x7000000)
                 geo_far += 0x400000;
         }
-        if (t - t0 > 1000000) b0 = 0;
     }
     if (t - t0 > 1000000) {
         u32 d = t - t0;

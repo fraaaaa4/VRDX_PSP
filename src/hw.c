@@ -20,11 +20,17 @@ static u32 bank;
 // ---- 32X frame buffer: zero bytes never land, through the overwrite image zero bytes of words do not either
 // (kept in the console's own byte order, so that the graphics chip can read them as they are)
 #define SW16(v) ((u16)((v) << 8 | ((v) >> 8 & 255)))
+// Which 32-byte pieces of each 512 bytes may hold something: only those are taken from there for a race's picture.
+u16 fb_mark[2][256];
+static u16 *marks = fb_mark[0];
+#define MARK(a) (marks[(a) >> 9] |= 1 << ((a) >> 5 & 15))
 void fb_byte(u32 a, u32 v) {
-    if (v & 255) fb_w[a & 0x1ffff] = (u8)v;
+    a &= 0x1ffff;
+    if (v & 255) fb_w[a] = (u8)v, MARK(a);
 }
 void fb_word(u32 a, u32 v, int over) {
     a &= 0x1fffe;
+    MARK(a);
     if (over) {
         if (v & 0xff00) fb_w[a] = (u8)(v >> 8);
         if (v & 255) fb_w[a + 1] = (u8)v;
@@ -42,12 +48,36 @@ static void fb_select(u32 v) {
     }
     vdp32[5] = (vdp32[5] & ~1) | (v & 1);
     fb_w = fbuf[!(v & 1)];
+    marks = fb_mark[!(v & 1)];
 } // FS names the frame on the screen
 // The 32X's VDP registers. It is never busy here, so waiting for it takes no time.
 static u32 vdp32_r(u32 r) {
     if (r == 0) return vdp32[0] | 0x8000;
     if (r == 0xa) return (vdp32[5] & 1) | (vdp.vb ? 0x8000 : 0) | 0x2000;
     return vdp32[r >> 1];
+}
+// memset for the frame buffer: whole lines of the cache are not read from memory first.
+static void wipe(u32 a, u32 v, u32 n) { // (never past the end of 512 bytes)
+    u8 *p = fb_w + a;
+    if (v & 255)
+        marks[a >> 9] = 0xffff;
+    else {
+        u32 from = (a & 511) + 31 >> 5, to = (a & 511) + n >> 5; // (the pieces wiped whole)
+        if (from < to) marks[a >> 9] &= ~((1u << to) - (1u << from));
+    }
+    u32 head = -(uintptr_t)p & 63;
+    if (head > n) head = n;
+    if (head) memset(p, v, head);
+    p += head;
+    n -= head;
+    u32 w = (v & 255) * 0x01010101u;
+    for (; n >= 64; n -= 64, p += 64) {
+        LINE_NEW(p);
+        u32a *o = (u32a *)p;
+        o[0] = o[1] = o[2] = o[3] = o[4] = o[5] = o[6] = o[7] = w;
+        o[8] = o[9] = o[10] = o[11] = o[12] = o[13] = o[14] = o[15] = w;
+    }
+    if (n) memset(p, v, n);
 }
 static void vdp32_w(u32 r, u32 v) {
     if (r == 0xa) {
@@ -59,9 +89,10 @@ static void vdp32_w(u32 r, u32 v) {
         u32 a = vdp32[3], n = (vdp32[2] & 255) + 1, r = 256 - (a & 255), k = n < r ? n : r;
         u16 w = SW16(v & 0xffff);
         if ((v & 255) == (v >> 8 & 255)) {
-            memset(fb_w + a * 2, v, k * 2);
-            if (n > k) memset(fb_w + (a & 0xff00) * 2, v, (n - k) * 2);
+            wipe(a * 2, v, k * 2);
+            if (n > k) wipe((a & 0xff00) * 2, v, (n - k) * 2);
         } else {
+            marks[a >> 8] = 0xffff;
             for (u32 i = 0; i < k; i++) p16(fb_w, (a + i) * 2, w);
             for (u32 i = 0; i < n - k; i++) p16(fb_w, ((a & 0xff00) + i) * 2, w);
         }
@@ -92,6 +123,27 @@ void dreq_word(u32 v) {
         if (!--regs32[8]) regs32[3] &= ~4;
     }
     dreq_run();
+}
+
+// The 68000's copy of 128 words from its RAM (A1) to the FIFO (A2). Nearly always the DMA channel waits for them: then
+// they go straight to where it would put them.
+void gen_188ec(void);
+void f_188ec(void) {
+    SH2 *s = &msh2;
+    u32 a = A1 & 0xffffff, to = s->dma[0].dar, n = 128;
+    if (A2 != 0xa15112u || a < 0xe00000 || (a & 0xffff) > 0x10000 - 2 * n || (a & 1) || !(regs32[3] & 4) ||
+        fifo_r != fifo_w || (s->dma[0].chcr & 0xc203) != 0x4001 || !(s->dmaor & 1) || s->dma[0].tcr < n ||
+        (regs32[8] && regs32[8] < n) || (to >> 24 & 0xdf) != 6 || (to & 0x3ffff) > 0x40000 - 2 * n || (to & 1)) {
+        gen_188ec();
+        return;
+    }
+    memcpy(sdram + (to & 0x3fffe), ram68 + (a & 0xfffe), 2 * n);
+    A1 += 2 * n;
+    s->dma[0].dar = to + 2 * n;
+    if (!(s->dma[0].tcr -= n)) s->dma[0].chcr |= 2;
+    if (regs32[8] && !(regs32[8] -= n)) regs32[3] &= ~4;
+    PC68 = r32(A7);
+    A7 += 4;
 }
 
 // ---- 32X system registers, both sides
@@ -177,6 +229,10 @@ static void bad_w(u32 a, u32 v, int n) {
 
 u32 io_r16(u32 a) {
     a &= 0xfffffe;
+    if (a - 0x900000 < 0x100000) { // (nearly all: the cartridge through its window)
+        u32 o = (bank << 20) + (a & 0xfffff);
+        return m16(rom, o < ROM_SIZE ? o : o - ROM_SIZE);
+    }
     if (a >= 0xe00000) return m16(ram68, a & 0xfffe);
     if (a >= 0xc00000) return vdp_r16(a);
     if (a >= 0xa15100 && a < 0xa15140) return sys_r(a & 0x3f);
@@ -185,7 +241,6 @@ u32 io_r16(u32 a) {
     if (a >= 0xa00000 && a < 0xa10000) return io_r8(a) << 8;
     if (a >= 0xa10000 && a < 0xa10020) return a1_r8(a | 1);
     if (a == 0xa11100) return 0; // the Z80 bus is always granted
-    if (a >= 0x900000 && a < 0xa00000) return m16(rom, ((bank << 20) | (a & 0xfffff)) % ROM_SIZE);
     if (a >= 0x880000) return m16(rom, a - 0x880000);
     if (a >= 0x840000 && a < 0x880000) return SW16(m16(fb_w, a & 0x1fffe));
     if (a < ROM_SIZE) return m16(rom, a);

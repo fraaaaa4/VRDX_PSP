@@ -16,6 +16,7 @@ extern u32 frames; // vertical blanks so far
 u32 vdp_r16(u32 a);
 void vdp_w16(u32 a, u32 v);
 void fb_word(u32 a, u32 v, int over);
+extern u16 fb_mark[2][256];
 void fb_byte(u32 a, u32 v);
 void dreq_word(u32 v);
 void sound_ym(int port, u32 reg, u32 v);

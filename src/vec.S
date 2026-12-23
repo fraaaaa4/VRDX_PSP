@@ -1,10 +1,16 @@
-// The two inner loops of the native geometry on the PSP's vector unit. tools/vec2c.py makes the same in C out of this file for the
+// The inner loops of the native geometry on the PSP's vector unit. tools/vec2c.py makes the same in C out of this file for the
 // PC and MIPS builds, so keep to the instructions it knows. (vdot instead of vtfm4: same time, no doubt about rows and columns.)
 .set noreorder
 .set noat
 .text
 .globl vec_corners
 .globl vec_shapes
+.globl vec_edges4
+.globl vec_edges3
+.globl vec_light
+.globl vec_reach
+.section .text.vec_corners,"ax",@progbits
+.align 4
 .ent vec_corners
 // vec_corners(const s16 *in /* x y z 1, by fours */, Corner *out, int fours, const float *k)
 // k: rows for x*z, y*z, z, near - z; four sides of the view; 0 0 0 0; 1 2 4 8; 16 . . .
@@ -94,11 +100,21 @@ vec_corners:
  nop
 .end vec_corners
 
+.section .text.vec_shapes,"ax",@progbits
+.align 4
 .ent vec_shapes
 // vec_shapes(void *const *list /* four corners and the shape's words, 5 pointers each */, float *out /* 12 each */, int n, const float *k)
-// out: least x y z, shade; greatest x y z, -; turn of the first three, turn of all, z of three, z of four
+// out: least x y z, shade; greatest x y z, flags; turn of the first three, turn of all, z of three, z of four
+// k: which way the light comes, 0 x y z; 0, -top, width, bottom: outside of it; -half, -half, width - half, height - half: over
+// an edge; 1 2 4 8; least height, 1 or -1 in a mirror, the turn from which a shape faces away; 1 32 32 16
+// flags: 1 2 4 8 over the left, top, right, bottom edge, 16 faces away, 32 or more not on the screen or too flat to be seen
 vec_shapes:
  lv.q C700,0($7)
+ lv.q C710,16($7)
+ lv.q C720,32($7)
+ lv.q C730,48($7)
+ lv.q C600,64($7)
+ lv.q C610,80($7)
 1:
  lw $8,0($4)
  lw $9,4($4)
@@ -127,16 +143,384 @@ vec_shapes:
  vdet.p S220,C200,C210
  vdet.p S221,C202,C212
  vadd.s S222,S230,S022
+ vneg.p C400,C120
+ vneg.p C410,C100
+ vmov.p C402,C100
+ vmov.p C412,C120
+ vsub.s S510,S121,S101
+ vmul.s S511,S220,S601
+ vdot.q S320,C310,C700
+ vsge.q C420,C400,C710
+ vslt.q C430,C720,C410
+ vadd.s S223,S222,S032
+ vslt.s S502,S510,S600
+ vslt.s S503,S602,S511
  addiu $4,$4,20
  addiu $6,$6,-1
- vdot.q S320,C310,C700
- sv.q C120,16($5)
- vadd.s S223,S222,S032
+ vfad.q S501,C420
+ vdot.q S500,C430,C730
  vf2id.s S103,S320,0
  sv.q C220,32($5)
+ vdot.q S123,C500,C610
+ vf2iz.s S123,S123,0
  sv.q C100,0($5)
+ sv.q C120,16($5)
  bne $6,$0,1b
  addiu $5,$5,48
  jr $31
  nop
 .end vec_shapes
+
+// vec_edges4(void *const *corners, Vertex *out, u32 colour, const float *k): four corners, the outline half a dot further out all
+// round, as two points for each corner: x moved the way each of its two edges goes (up or down the screen), y where they turn.
+// k: half a dot across (less than nothing for shapes the other way round), a quarter down. Says how many edges are not level, as a float.
+.section .text.vec_edges4,"ax",@progbits
+.align 4
+.ent vec_edges4
+vec_edges4:
+ lw $8,0($4)
+ lw $9,4($4)
+ lw $10,8($4)
+ lw $11,12($4)
+ lv.q C000,0($8)
+ lv.q C010,0($9)
+ lv.q C020,0($10)
+ lv.q C030,0($11)
+ lv.q C700,0($7)
+ vsub.q C100,R001[y,z,w,x],R001
+ mtv $6,S200
+ mtv $6,S210
+ mtv $6,S220
+ mtv $6,S230
+ vsgn.q C100,C100
+ mtv $6,S300
+ mtv $6,S310
+ mtv $6,S320
+ mtv $6,S330
+ vzero.q R203
+ vmov.q C110,C100[w,x,y,z]
+ vzero.q R303
+ vscl.q C120,C100,S700
+ vscl.q C130,C110,S700
+ vsub.q C400,C110,C100
+ vdot.q S410,C100,C100
+ vadd.q R301,R000,C120
+ vadd.q R201,R000,C130
+ vscl.q C400,C400,S701
+ vadd.q R202,R001,C400
+ vmov.q R302,R202
+ sv.q C200,0($5)
+ sv.q C300,16($5)
+ sv.q C210,32($5)
+ sv.q C310,48($5)
+ sv.q C220,64($5)
+ sv.q C320,80($5)
+ sv.q C230,96($5)
+ sv.q C330,112($5)
+ mfv $2,S410
+ jr $31
+ nop
+.end vec_edges4
+
+// the same for three
+.section .text.vec_edges3,"ax",@progbits
+.align 4
+.ent vec_edges3
+vec_edges3:
+ lw $8,0($4)
+ lw $9,4($4)
+ lw $10,8($4)
+ lv.q C000,0($8)
+ lv.q C010,0($9)
+ lv.q C020,0($10)
+ lv.q C700,0($7)
+ vsub.t C100,R001[y,z,x],R001
+ mtv $6,S200
+ mtv $6,S210
+ mtv $6,S220
+ vsgn.t C100,C100
+ mtv $6,S300
+ mtv $6,S310
+ mtv $6,S320
+ vzero.t R203
+ vmov.t C110,C100[z,x,y]
+ vzero.t R303
+ vscl.t C120,C100,S700
+ vscl.t C130,C110,S700
+ vsub.t C400,C110,C100
+ vdot.t S410,C100,C100
+ vadd.t R301,R000,C120
+ vadd.t R201,R000,C130
+ vscl.t C400,C400,S701
+ vadd.t R202,R001,C400
+ vmov.t R302,R202
+ sv.q C200,0($5)
+ sv.q C300,16($5)
+ sv.q C210,32($5)
+ sv.q C310,48($5)
+ sv.q C220,64($5)
+ sv.q C320,80($5)
+ mfv $2,S410
+ jr $31
+ nop
+.end vec_edges3
+
+.section .text.vec_light,"ax",@progbits
+.align 4
+.ent vec_light
+// vec_light(const float *in, Vertex *out, int fours, const float *k): points of the camera's space, by fours, as corners on the
+// screen in the light that falls there.
+// in: x, y, z of the first four; what to add to them for the next four
+// k: nine rows of numbers (light_k in geo.c), the count of lamps, then four rows for each: the point's x, y, z in the car's space,
+// and how strong its beams and its tail lamps are
+vec_light:
+ lv.q C000,0($4)
+ lv.q C010,16($4)
+ lv.q C020,32($4)
+ lv.q C400,48($4)
+ lv.q C410,64($4)
+ lv.q C420,80($4)
+ lv.q C500,0($7)
+ lv.q C510,16($7)
+ lv.q C520,32($7)
+ lv.q C530,48($7)
+ lv.q C600,64($7)
+ lv.q C610,80($7)
+ lv.q C620,96($7)
+ lv.q C700,112($7)
+ lv.q C710,128($7)
+ lv.q C720,144($7)
+ lv.q C730,160($7)
+1:
+ lw $9,176($7)
+ addiu $8,$7,192
+ vzero.q C100
+ vzero.q C110
+2:
+ lv.q C200,0($8)
+ lv.q C210,16($8)
+ lv.q C220,32($8)
+ lv.q C230,48($8)
+ vscl.q C300,C000,S200
+ vscl.q C120,C010,S201
+ vscl.q C130,C020,S202
+ vscl.q C310,C000,S210
+ vadd.q C300,C300,C120
+ vscl.q C430,C010,S211
+ vscl.q C120,C020,S212
+ vadd.q C300,C300,C130
+ vscl.q C320,C000,S220
+ vadd.q C310,C310,C430
+ vscl.q C130,C010,S221
+ vscl.q C430,C020,S222
+ vadd.q C310,C310,C120
+ vadd.q C320,C320,C130
+ vadd.q C300,C300,C200[w,w,w,w]
+ vadd.q C310,C310,C210[w,w,w,w]
+ vadd.q C320,C320,C430
+ vadd.q C330,C320,C220[w,w,w,w]
+ // the beams: d in C330, x in C300, height in C310
+ vscl.q C120,C330,S501
+ vadd.q C130,C300,C500[z,z,z,z]
+ vsub.q C430,C300,C500[z,z,z,z]
+ vadd.q C120,C120,C500[x,x,x,x]
+ vrcp.q C120,C120
+ vmul.q C130,C130,C120
+ vmul.q C430,C430,C120
+ vmul.q C130,C130,C130
+ vmul.q C430,C430,C430
+ vocp.q C130,C130
+ vocp.q C430,C430
+ vsat0.q C130,C130
+ vsat0.q C430,C430
+ vmul.q C130,C130,C130
+ vmul.q C430,C430,C430
+ vscl.q C120,C330,S523
+ vadd.q C130,C130,C430
+ vscl.q C430,C330,S521
+ vadd.q C120,C120,C520[z,z,z,z]
+ vadd.q C430,C430,C520[x,x,x,x]
+ vsat0.q C120,C120
+ vsat0.q C430,C430
+ vmul.q C130,C130,C120
+ vscl.q C120,C330,S510
+ vmul.q C130,C130,C430
+ vscl.q C430,C330,S513
+ vadd.q C320,C310,C510[y,y,y,y]
+ vmul.q C120,C120,C120
+ vadd.q C430,C430,C510[z,z,z,z]
+ vmax.q C320,C320,C320[0,0,0,0]
+ vscl.q C130,C130,S503
+ vrcp.q C430,C430
+ vadd.q C120,C120,C120[1,1,1,1]
+ vmul.q C320,C320,C430
+ vmul.q C320,C320,C320
+ vadd.q C320,C320,C320[1,1,1,1]
+ vmul.q C120,C120,C320
+ vrcp.q C120,C120
+ vscl.q C430,C330,S531
+ vscl.q C320,C330,S602
+ vmul.q C130,C130,C120
+ // what spills to the sides
+ vadd.q C430,C430,C530[x,x,x,x]
+ vocp.q C320,C320
+ vrcp.q C430,C430
+ vscl.q C120,C330,S601
+ vsat0.q C320,C320
+ vmul.q C430,C430,C300
+ vadd.q C120,C120,C600[x,x,x,x]
+ vmul.q C430,C430,C430
+ vsat0.q C120,C120
+ vocp.q C430,C430
+ vmul.q C320,C320,C120
+ vsat0.q C430,C430
+ vsub.q C120,C310,C530[w,w,w,w]
+ vmul.q C430,C430,C430
+ vmax.q C120,C120,C120[0,0,0,0]
+ vmul.q C430,C430,C320
+ vadd.q C120,C120,C120[1,1,1,1]
+ vrcp.q C120,C120
+ vscl.q C430,C430,S532
+ vsge.q C320,C330,C620[y,y,y,y]
+ vmul.q C430,C430,C120
+ vadd.q C130,C130,C430
+ vmul.q C130,C130,C320
+ vscl.q C130,C130,S230
+ vsub.q C320,C610[x,x,x,x],C330
+ vadd.q C100,C100,C130
+ // the tail lamps' red: the way behind the car in C320
+ vscl.q C120,C320,S612
+ vscl.q C430,C320,S613
+ vadd.q C120,C120,C610[y,y,y,y]
+ vocp.q C430,C430
+ vrcp.q C120,C120
+ vsat0.q C430,C430
+ vmul.q C120,C120,C300
+ vmul.q C430,C430,C430
+ vmul.q C120,C120,C120
+ vmax.q C310,C310,C310[0,0,0,0]
+ vocp.q C120,C120
+ vsub.q C310,C620[x,x,x,x],C310
+ vsat0.q C120,C120
+ vmax.q C310,C310,C310[0,0,0,0]
+ vmul.q C120,C120,C430
+ vsge.q C430,C320,C620[z,z,z,z]
+ vmul.q C120,C120,C310
+ addiu $9,$9,-1
+ vmul.q C120,C120,C430
+ addiu $8,$8,64
+ vscl.q C120,C120,S231
+ bne $9,$0,2b
+ vadd.q C110,C110,C120
+ // the colour of each, its place on the screen
+ vadd.q C120,C100,C110
+ vrcp.q C030,C020
+ vmin.q C120,C120,C600[w,w,w,w]
+ vscl.q C130,C000,S700
+ vscl.q C120,C120,S623
+ vscl.q C430,C010,S701
+ vocp.q C120,C120
+ vmul.q C130,C130,C030
+ vmul.q C100,C100,C120
+ vmul.q C110,C110,C120
+ vmul.q C430,C430,C030
+ vscl.q C300,C720,S100
+ vscl.q C310,C730,S110
+ vscl.q C320,C720,S101
+ vscl.q C330,C730,S111
+ vadd.q C300,C300,C310
+ vadd.q R201,C130,C700[z,z,z,z]
+ vadd.q C320,C320,C330
+ vadd.q C300,C300,C710
+ vadd.q R202,C430,C700[w,w,w,w]
+ vadd.q C320,C320,C710
+ vscl.q C310,C720,S102
+ vscl.q C330,C730,S112
+ vscl.q C130,C720,S103
+ vscl.q C430,C730,S113
+ vadd.q C310,C310,C330
+ vadd.q C130,C130,C430
+ vf2iz.q C300,C300,23
+ vadd.q C310,C310,C710
+ vf2iz.q C320,C320,23
+ vadd.q C130,C130,C710
+ vi2uc.q S200,C300
+ vf2iz.q C310,C310,23
+ vi2uc.q S210,C320
+ vf2iz.q C130,C130,23
+ vi2uc.q S220,C310
+ vzero.q R203
+ vi2uc.q S230,C130
+ sv.q C200,0($5)
+ sv.q C210,16($5)
+ sv.q C220,32($5)
+ vadd.q C000,C000,C400
+ sv.q C230,48($5)
+ vadd.q C010,C010,C410
+ addiu $6,$6,-1
+ vadd.q C020,C020,C420
+ bne $6,$0,1b
+ addiu $5,$5,64
+ jr $31
+ nop
+.end vec_light
+
+.section .text.vec_reach,"ax",@progbits
+.align 4
+.ent vec_reach
+// vec_reach(const float *in, -, -, const float *k): whether four points (as vec_light's) all lie to one side of a car's light.
+// k: the car's three rows; -0.3 and the beams' reach; 2.6 0.42 and their half width; the way from the nose back to the tail and
+// 3.6; -0.2 and 8: the tail lamps'; 1 256. Below 256: not 0, the beams do not touch them; from there on, nor do the tail lamps.
+vec_reach:
+ lv.q C000,0($4)
+ lv.q C010,16($4)
+ lv.q C020,32($4)
+ lv.q C200,0($7)
+ lv.q C220,32($7)
+ lv.q C500,48($7)
+ lv.q C510,64($7)
+ vscl.q C300,C000,S200
+ vscl.q C120,C010,S201
+ vscl.q C130,C020,S202
+ vscl.q C330,C000,S220
+ vadd.q C300,C300,C120
+ vscl.q C310,C010,S221
+ vscl.q C320,C020,S222
+ vadd.q C300,C300,C130
+ vadd.q C330,C330,C310
+ vadd.q C300,C300,C200[w,w,w,w]
+ vadd.q C330,C330,C320
+ vadd.q C330,C330,C220[w,w,w,w]
+ vscl.q C310,C330,S503
+ vsub.q C320,C510[x,x,x,x],C330
+ vadd.q C310,C310,C500[z,z,z,z]
+ vslt.q C100,C330,C500[x,x,x,x]
+ vslt.q C110,C500[y,y,y,y],C330
+ vslt.q C120,C310,C300
+ vadd.q C310,C310,C300
+ vavg.q S400,C100
+ vslt.q C130,C310,C310[0,0,0,0]
+ vavg.q S401,C110
+ vslt.q C100,C320,C510[z,z,z,z]
+ vavg.q S402,C120
+ vslt.q C110,C510[w,w,w,w],C320
+ vavg.q S403,C130
+ vslt.q C120,C510[y,y,y,y],C300
+ vadd.q C310,C300,C510[y,y,y,y]
+ vavg.q S410,C100
+ vavg.q S411,C110
+ vslt.q C130,C310,C310[0,0,0,0]
+ vavg.q S412,C120
+ vsge.q C400,C400,C400[1,1,1,1]
+ vavg.q S413,C130
+ vfad.q S420,C400
+ vsge.q C410,C410,C410[1,1,1,1]
+ vfad.q S421,C410
+ lv.s S422,80($7)
+ vmul.s S421,S421,S422
+ vadd.s S420,S420,S421
+ vf2iz.s S420,S420,0
+ mfv $2,S420
+ jr $31
+ nop
+.end vec_reach

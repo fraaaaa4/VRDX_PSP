@@ -183,8 +183,15 @@ INL s32 osc(u32 ph, s32 mod, s32 g) { return sint[((ph >> 10) + mod) & 1023] * g
         s32 a_ = (p)->lv + (p)->tl;                                                                                    \
         (s32) gain[a_ > EG_MAX ? EG_MAX : a_];                                                                         \
     })
-// `n` samples of a channel added to `out`; the envelopes step every third sample, so the loop runs in threes.
-static void ch_render(Ch *c, s32 *out, int n, int egt0, u32 egc0) {
+// How many steps of the envelope clock, from step c on, pass before this operator's envelope does anything.
+INL u32 eg_rest(const Op *p, u32 c) {
+    int s = p->st;
+    if (s == OFF || p->rate[s] < 2 || s == SUS && p->lv >= EG_MAX) return 0xffff;
+    return -c & ((1u << p->sh[s]) - 1);
+}
+// `n` samples of a channel added to `out`. The envelopes' clock steps every third sample, but mostly nothing changes
+// then: the loops run from one change to the next.
+static void ch_render(Ch *c, s32 *out, int n, int t, u32 clock) {
     if (c->dirty) ch_update(c);
     Op *a = &c->op[0], *b = &c->op[1], *d = &c->op[2], *e = &c->op[3];
     static const u8 carr[8] = {8, 8, 8, 8, 10, 14, 14, 15};
@@ -204,63 +211,50 @@ static void ch_render(Ch *c, s32 *out, int n, int egt0, u32 egc0) {
     }
     u32 p0 = a->ph, p1 = b->ph, p2 = d->ph, p3 = e->ph, i0 = a->inc, i1 = b->inc, i2 = d->inc, i3 = e->inc;
     s32 o0 = c->o0, o1 = c->o1, mem = c->mem;
-    int fb = c->fb ? 10 - c->fb : 31;
-    int left = n, t = egt0;
+    int fb = c->fb ? 10 - c->fb : 0, fbm = c->fb ? -1 : 0;
     u32 keep = egc;
-    egc = egc0;
-    if (!live) {
-        while (left > 0) {
-            int k = 3 - t;
-            if (k > left) k = left;
-            left -= k;
-            t += k;
-            if (t == 3) {
-                t = 0;
-                egc++;
-                eg(a);
-                eg(b);
-                eg(d);
-                eg(e);
-            }
-        }
-        egc = keep;
-        return;
-    }
-    while (left > 0) {
-        int k = 3 - t;
-        if (k > left) k = left;
+    egc = clock;
+    for (int left = n; left > 0;) {
+        u32 r = eg_rest(a, egc + 1), q;
+        if ((q = eg_rest(b, egc + 1)) < r) r = q;
+        if ((q = eg_rest(d, egc + 1)) < r) r = q;
+        if ((q = eg_rest(e, egc + 1)) < r) r = q;
+        int k = 3 - t + 3 * (int)r, go = k <= left;
+        if (!go) k = left;
         left -= k;
-        t += k;
-        u32 x0 = ATTN(a), x1 = ATTN(b), x2 = ATTN(d), x3 = ATTN(e);
+        if (live) {
+            s32 x0 = ATTN(a), x1 = ATTN(b), x2 = ATTN(d), x3 = ATTN(e), s, s2, s3;
+            const s32 *end = out + k;
 #define LOOP(body)                                                                                                     \
-    while (k--) {                                                                                                      \
-        s32 f = fb < 31 ? (o0 + o1) >> fb : 0;                                                                         \
+    do {                                                                                                               \
+        s32 f = (o0 + o1) >> fb & fbm;                                                                                 \
         o0 = o1;                                                                                                       \
         o1 = osc(p0, f, x0);                                                                                           \
-        s32 m = o0 >> 1, s, s2, s3;                                                                                    \
         body p0 += i0;                                                                                                 \
         p1 += i1;                                                                                                      \
         p2 += i2;                                                                                                      \
         p3 += i3;                                                                                                      \
-        if (s > 8191)                                                                                                  \
-            s = 8191;                                                                                                  \
-        else if (s < -8192)                                                                                            \
-            s = -8192;                                                                                                 \
         *out++ += s;                                                                                                   \
-    }
-        switch (c->alg) {
-        case 0: LOOP(s3 = osc(p2, mem >> 1, x2); mem = osc(p1, m, x1); s = osc(p3, s3 >> 1, x3);) break;
-        case 1: LOOP(s3 = osc(p2, mem >> 1, x2); mem = osc(p1, 0, x1) + o0; s = osc(p3, s3 >> 1, x3);) break;
-        case 2: LOOP(s3 = osc(p2, mem >> 1, x2); mem = osc(p1, 0, x1); s = osc(p3, (s3 + o0) >> 1, x3);) break;
-        case 3: LOOP(s3 = osc(p2, 0, x2); s = osc(p3, (s3 + mem) >> 1, x3); mem = osc(p1, m, x1);) break;
-        case 4: LOOP(s3 = osc(p2, 0, x2); s = osc(p1, m, x1) + osc(p3, s3 >> 1, x3);) break;
-        case 5: LOOP(s3 = osc(p2, mem >> 1, x2); mem = o0; s = osc(p1, m, x1) + s3 + osc(p3, m, x3);) break;
-        case 6: LOOP(s = osc(p1, m, x1) + osc(p2, 0, x2) + osc(p3, 0, x3);) break;
-        default: LOOP(s = o0 + osc(p1, 0, x1) + osc(p2, 0, x2) + osc(p3, 0, x3);) break;
+    } while (out != end)
+#define M (o0 >> 1)
+#define SUM(x)                                                                                                         \
+    s = x;                                                                                                             \
+    if (s > 8191) s = 8191;                                                                                            \
+    if (s < -8192) s = -8192; // (one operator alone never gets there)
+            switch (c->alg) {
+            case 0: LOOP(s3 = osc(p2, mem >> 1, x2); mem = osc(p1, M, x1); s = osc(p3, s3 >> 1, x3);); break;
+            case 1: LOOP(s3 = osc(p2, mem >> 1, x2); mem = osc(p1, 0, x1) + o0; s = osc(p3, s3 >> 1, x3);); break;
+            case 2: LOOP(s3 = osc(p2, mem >> 1, x2); mem = osc(p1, 0, x1); s = osc(p3, (s3 + o0) >> 1, x3);); break;
+            case 3: LOOP(s3 = osc(p2, 0, x2); s = osc(p3, (s3 + mem) >> 1, x3); mem = osc(p1, M, x1);); break;
+            case 4: LOOP(s3 = osc(p2, 0, x2); SUM(osc(p1, M, x1) + osc(p3, s3 >> 1, x3))); break;
+            case 5: LOOP(s3 = osc(p2, mem >> 1, x2); mem = o0; SUM(osc(p1, M, x1) + s3 + osc(p3, M, x3))); break;
+            case 6: LOOP(SUM(osc(p1, M, x1) + osc(p2, 0, x2) + osc(p3, 0, x3))); break;
+            default: LOOP(SUM(o0 + osc(p1, 0, x1) + osc(p2, 0, x2) + osc(p3, 0, x3))); break;
+            }
         }
-        if (t == 3) {
+        if (go) {
+            egc += 1 + r;
             t = 0;
-            egc++;
             eg(a);
             eg(b);
             eg(d);
@@ -268,6 +262,7 @@ static void ch_render(Ch *c, s32 *out, int n, int egt0, u32 egc0) {
         }
     }
     egc = keep;
+    if (!live) return;
     a->ph = p0;
     b->ph = p1;
     d->ph = p2;
@@ -318,17 +313,27 @@ static void psg_render(s32 *out, int n) {
             for (int i = 0; i < n; i++) out[i] += v / 2;
             continue;
         }
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n;) {
             ph += step;
             if (ph >= 2 * half) ph -= 2 * half;
-            s32 e = ph < half ? ph : ph - half;
-            int s = ph < half ? v : 0;
-            if ((u32)e < step) {
-                int f = (int)(((u64)e * v) / step);
-                s = ph < half ? f : v - f;
+            int up = ph < half;
+            u32 e = up ? ph : ph - half;
+            if (e >= half) { // (the note went up: its place in the old, longer wave comes back a wave at a time)
+                i++;
+                continue;
             }
-            out[i] += s;
-        } // (the edge's share of the sample)
+            if (e < step) {
+                int f = e * (u32)v / step;
+                out[i++] += up ? f : v - f; // the edge's share of the sample
+                continue;
+            }
+            int k = (half - 1 - e) / step + 1; // the samples up to the next edge
+            if (k > n - i) k = n - i;
+            ph += (k - 1) * step;
+            if (up)
+                for (int j = i; j < i + k; j++) out[j] += v;
+            i += k;
+        }
         psg.ph[c] = ph;
     }
     int v = pvol[psg.vol[3]];
@@ -337,7 +342,6 @@ static void psg_render(s32 *out, int n) {
             ph = psg.ph[3];
         for (int i = 0; i < n; i++) {
             ph += step;
-            int s = 0, k = 0;
             while (ph >= full) {
                 ph -= full;
                 u32 f = psg.n[3] & 4 ? (psg.lfsr ^ psg.lfsr >> 3) & 1 : psg.lfsr & 1;
@@ -495,31 +499,48 @@ void sound_mute(int m) { mute = m; }
 void sound_render(s16 *out, int n) { // stereo, SND_RATE
     static s32 l[512], m[512], r[512], one[512], hp[2];
     while (n > 0) {
-        int k = n > 512 ? 512 : n;
-        memset(l, 0, k * 4);
-        memset(r, 0, k * 4);
+        int k = n > 512 ? 512 : n, sides = 0;
         memset(m, 0, k * 4);
-        int t0 = egt;
-        u32 c0 = egc;
         for (int c = 0; c < 6; c++) {
-            s32 *to = ch[c].pan == 0xc0 ? m : ch[c].pan == 0x80 ? l : ch[c].pan == 0x40 ? r : one;
+            int pan = ch[c].pan;
+            s32 *to = pan == 0xc0 ? m : pan == 0x80 ? l : pan == 0x40 ? r : one;
+            if (to != m && !(sides & pan)) { // (few channels are ever at one side)
+                memset(to, 0, k * 4);
+                sides |= pan | 1;
+            }
             if (c == 5 && snd.dac_on) {
                 if (!(mute & 4)) dac_render(to, k);
             } else if (!(mute & 1))
-                ch_render(&ch[c], to, k, t0, c0);
+                ch_render(&ch[c], to, k, egt, egc);
         }
-        egt = (t0 + k) % 3;
-        egc = c0 + (t0 + k) / 3;
+        egc += (egt + k) / 3;
+        egt = (egt + k) % 3;
         if (!(mute & 2)) psg_render(m, k);
-        for (int i = 0; i < k; i++) {
-            s32 a = (l[i] + m[i]) * FM_GAIN,
-                b = (r[i] + m[i]) * FM_GAIN; // (and no standing offset: the chips only push one way)
-            hp[0] += (a - hp[0]) >> 9;
-            hp[1] += (b - hp[1]) >> 9;
-            a = (a - hp[0]) >> 8;
-            b = (b - hp[1]) >> 8;
-            out[2 * i] = a > 32767 ? 32767 : a < -32768 ? -32768 : a;
-            out[2 * i + 1] = b > 32767 ? 32767 : b < -32768 ? -32768 : b;
+        if (sides & 0xc0) {
+            if (!(sides & 0x80)) memset(l, 0, k * 4);
+            if (!(sides & 0x40)) memset(r, 0, k * 4);
+            for (int i = 0; i < k; i++) {
+                s32 a = (l[i] + m[i]) * FM_GAIN,
+                    b = (r[i] + m[i]) * FM_GAIN; // (and no standing offset: the chips only push one way)
+                hp[0] += (a - hp[0]) >> 9;
+                hp[1] += (b - hp[1]) >> 9;
+                a = (a - hp[0]) >> 8;
+                b = (b - hp[1]) >> 8;
+                out[2 * i] = a > 32767 ? 32767 : a < -32768 ? -32768 : a;
+                out[2 * i + 1] = b > 32767 ? 32767 : b < -32768 ? -32768 : b;
+            }
+        } else {
+            s32 h0 = hp[0], h1 = hp[1];
+            for (int i = 0; i < k; i++) { // the same in both ears
+                s32 a = m[i] * FM_GAIN, b = a;
+                h0 += (a - h0) >> 9;
+                h1 += (b - h1) >> 9;
+                a = (a - h0) >> 8;
+                b = (b - h1) >> 8;
+                out[2 * i] = a > 32767 ? 32767 : a < -32768 ? -32768 : a;
+                out[2 * i + 1] = b > 32767 ? 32767 : b < -32768 ? -32768 : b;
+            }
+            hp[0] = h0, hp[1] = h1;
         }
         pwm_render(out, k);
         out += 2 * k;

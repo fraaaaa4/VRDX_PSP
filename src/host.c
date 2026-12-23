@@ -88,6 +88,22 @@ static void tri(float *o, int W, int H, const PVtx *a, const PVtx *b, const PVtx
 }
 static int nfans;
 static float ge_t = 1;
+static void tri_smooth(float *o, int W, int H, const PVtx *a) {
+    float d0 = (a[1].x - a[0].x) * (a[2].y - a[0].y) - (a[1].y - a[0].y) * (a[2].x - a[0].x);
+    if (d0 == 0) return;
+    float x0 = fminf(a[0].x, fminf(a[1].x, a[2].x)), x1 = fmaxf(a[0].x, fmaxf(a[1].x, a[2].x)),
+          y0 = fminf(a[0].y, fminf(a[1].y, a[2].y)), y1 = fmaxf(a[0].y, fmaxf(a[1].y, a[2].y));
+    for (int y = y0 < 0 ? 0 : (int)y0; y < H && y <= y1; y++)
+        for (int x = x0 < 0 ? 0 : (int)x0; x < W && x <= x1; x++) {
+            float X = x + .5f, Y = y + .5f,
+                  u = ((X - a[0].x) * (a[2].y - a[0].y) - (Y - a[0].y) * (a[2].x - a[0].x)) / d0,
+                  v = ((a[1].x - a[0].x) * (Y - a[0].y) - (a[1].y - a[0].y) * (X - a[0].x)) / d0;
+            if (u < 0 || v < 0 || u + v >= 1) continue;
+            for (int k = 0; k < 3; k++)
+                o[(y * W + x) * 3 + k] =
+                    (a[0].c >> 8 * k & 255) * (1 - u - v) + (a[1].c >> 8 * k & 255) * u + (a[2].c >> 8 * k & 255) * v;
+        }
+}
 static void tri_lit(float *o, int W, int H, const PVtx *a, int mul) {
     float d0 = (a[1].x - a[0].x) * (a[2].y - a[0].y) - (a[1].y - a[0].y) * (a[2].x - a[0].x);
     if (d0 == 0) return;
@@ -109,6 +125,16 @@ static void tri_lit(float *o, int W, int H, const PVtx *a, int mul) {
 static void lits(float *o, int W, int H, int *k, int b) {
     for (; *k < geo_nl && geo_lit[*k].b >= b; ++*k)
         for (int i = 0; i < geo_lit[*k].n; i += 3) tri_lit(o, W, H, geo_lv + geo_lit[*k].v + i, geo_lit[*k].mul);
+}
+static const u32 *paint(int inv) { // the 256 colours for geo_build
+    static u32 p[256];
+    for (int i = 0; i < 256; i++) {
+        u32 c = hour_solid(pal32[i]);
+        p[i] = (c >> 15 ^ inv) & 1
+                   ? (c & 31) * 255 / 31 | ((c >> 5 & 31) * 255 / 31) << 8 | ((c >> 10 & 31) * 255 / 31) << 16 | 1 << 24
+                   : 0;
+    }
+    return p;
 }
 void soft_ge(float *o, int W, int H) {
     static Pals p;
@@ -137,19 +163,23 @@ void soft_ge(float *o, int W, int H) {
         }
     if (geo_ready()) {
         GView gv = {W / 320.f, H / 192.f, W, H, 16};
-        geo_build(ge_t, &gv);
+        geo_build(ge_t, &gv, paint(inv));
         int k = 0;
-        for (int b = GEO_BUCKET - 1; b >= 0; lits(o, W, H, &k, b), b--)
-            for (u32 i = geo_at[b].first; i != 0xffff; i = geo_fan[i].next) {
-                GFan *g = &geo_fan[i];
-                u32 c = hour_solid(pal32[g->col]);
-                if (!((c >> 15 ^ inv) & 1)) continue;
-                c = (c & 31) * 255 / 31 | ((c >> 5 & 31) * 255 / 31) << 8 | ((c >> 10 & 31) * 255 / 31) << 16 |
-                    (u32)g->a << 24;
-                PVtx a[16];
-                for (int j = 0; j < g->n; j++) a[j] = (PVtx){c, geo_v[g->v + j].x, geo_v[g->v + j].y, 0};
-                for (int j = 2; j < g->n; j++) tri(o, W, H, a, a + j - 1, a + j);
+        for (int i = 0; i <= geo_nf; i++) {
+            int b = i < geo_nf ? GEO_BUCKET - 1 - (geo_key[geo_order[i]] & 0xfff) : -1;
+            lits(o, W, H, &k, b + 1); // (what lies further than this one's distance)
+            if (i == geo_nf) break;
+            GFan *g = &geo_fan[geo_order[i]];
+            PVtx *a = geo_v + g->v;
+            int strip = (g->n >> 16 & 7) == 4;
+            for (int j = 2; j < (g->n & 0xffff); j++) {
+                PVtx t[3] = {a[strip ? j - 2 : 0], a[j - 1], a[j]};
+                if (t[0].c == t[1].c && t[0].c == t[2].c)
+                    tri(o, W, H, t, t + 1, t + 2);
+                else
+                    tri_smooth(o, W, H, t);
             }
+        }
     }
     int n = poly_build(fbn, v, len, W / 320.f, H / 192.f, 16, H, inv, ge_t);
     PVtx *q = v;
@@ -185,6 +215,13 @@ static void ge_shot(int n, int W, int H) {
     for (int i = 0; i < W * H * 3; i++) fputc((int)(o[i] + .5f), f);
     fclose(f);
     printf("frame %d: %d flat shapes, %d solid, %d corners\n", n, poly_count(vdp32[5] & 1), geo_nf, geo_nv);
+}
+void line_new(void *p) { // (what the PSP leaves in such a line is not what was there)
+#if SIM == 1             // (a PC)
+    memset(p, 0xaa, 64);
+#else
+    *(volatile u32 *)p = 0xaaaaaaaa;
+#endif
 }
 static unsigned rs[2];
 static int hold[2], cur[2], mode_, rnd_on;
@@ -296,7 +333,7 @@ void on_vblank(void) {
             scr_dirty = 0;
             if (geo_step() < 3) {
                 float t = geo_joined() ? (geo_step() + 1) / 3.f : 1;
-                geo_build(t, &g);
+                geo_build(t, &g, paint(0));
                 poly_build(vdp32[5] & 1, v, len, g.sx, g.sy, 16, 512, 0, t);
                 sky_ready();
                 sky_between(t);
@@ -312,6 +349,17 @@ void on_vblank(void) {
             md_dirty = scr_dirty = 0;
             if (f >= last) printf("pictures %d, layers %d\n", np, nm);
         }
+    }
+    if (getenv("MARKCHK")) { // whatever is in the frame buffers must lie in marked pieces
+        static int n, bad, set;
+        for (int b = 0; b < 2; b++)
+            for (int i = 0x4000; i < 0x20000; i++) {
+                int m = fb_mark[b][i >> 9] >> (i >> 5 & 15) & 1;
+                if (!(i & 31)) set += m;
+                if (fbuf[b][i] && !m) bad++;
+            }
+        n++;
+        if (f >= last) printf("marks: %d fields, %d bytes outside, %.0f pieces of 3584 marked\n", n, bad, set / 2. / n);
     }
     if (getenv("GECHK") && f % atoi(getenv("GECHK")) == 0) {
         int ge_check(int *);

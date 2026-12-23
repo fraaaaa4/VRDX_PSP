@@ -11,16 +11,16 @@ out = subprocess.run(
 
 
 def elems(r):  # C102.p -> the S registers it is made of
-    m = re.fullmatch(r"([SCR])(\d)(\d)(\d)\.([spq])", r)
+    m = re.fullmatch(r"([SCR])(\d)(\d)(\d)\.([sptq])", r)
     k, mt, c, w = m[1], int(m[2]), int(m[3]), int(m[4])
-    n = {"s": 1, "p": 2, "q": 4}[m[5]]
+    n = {"s": 1, "p": 2, "t": 3, "q": 4}[m[5]]
     assert (k == "S") == (n == 1)
     e = [(c, w + i) if k != "R" else (c + i, w) for i in range(n)]
     assert all(a < 4 and b < 4 for a, b in e), r
     return ["V[%d][%d][%d]" % (mt, a, b) for a, b in e]
 
 
-REG = {"zero": 0, "a0": 4, "a1": 5, "a2": 6, "a3": 7, "t0": 8, "t1": 9, "t2": 10, "t3": 11, "t4": 12}
+REG = {"zero": 0, "v0": 2, "a0": 4, "a1": 5, "a2": 6, "a3": 7, "t0": 8, "t1": 9, "t2": 10, "t3": 11, "t4": 12, "t5": 13}
 
 
 def g(r):
@@ -28,7 +28,7 @@ def g(r):
 
 
 print(
-    "// made by tools/vec2c.py from src/vec.S\n#include <math.h>\n#include <string.h>\n#include <stdint.h>\ntypedef union { float f; int32_t i; } W;\n#define F(x) (x).f\nstatic inline float fz(float a) { return fabsf(a) < 1.17549435e-38f ? 0 : a; }   // (what is too small counts as nothing there)"
+    "// made by tools/vec2c.py from src/vec.S\n#include <math.h>\n#include <string.h>\n#include <stdint.h>\ntypedef union { float f; int32_t i; } W;\n#define F(x) (x).f\nstatic inline float fz(float a) { return fabsf(a) < 1.17549435e-38f ? 0 : a; }\nstatic inline int32_t whole(float a) { return a >= 2147483648.f ? 0x7fffffff : a < -2147483648.f ? (int32_t)0x80000000 : (int32_t)a; }   // (what is too small counts as nothing there)"
 )
 fn = None
 lines = []
@@ -46,15 +46,32 @@ targets = {
 }
 
 
+turned = [None, None]  # what a vpfxs or a vpfxt before makes of the next instruction's operands
+
+
+def pick(x, how):  # the elements in another order, or the constants 0 and 1
+    return [x["xyzw".index(how[i])] if how[i] in "xyzw" else "((W){.f = %s})" % how[i] for i in range(len(x))]
+
+
 def one(op, a):
+    global turned
     b, _, s = op.partition(".")
-    L = []
+    if op in ("vpfxs", "vpfxt"):
+        turned[op == "vpfxt"] = a
+        return ""
+    if op == "mtv":
+        return "%s.i = (int32_t)%s;" % (elems(a[1])[0], g(a[0]))
+    if op == "mfv":
+        return "%s = (uint32_t)%s.i;" % (g(a[0]), elems(a[1])[0])
     if op == "nop":
         return ""
-    if op == "addiu" and fn_now == "vec_shapes" and a[0] == "a0":
+    if op == "addiu" and fn_now != "vec_corners" and a[0] == "a0":
         return "%s = %s + (%s) / 4 * sizeof(void *);" % (g(a[0]), g(a[1]), a[2])  # (its list is of pointers)
     if op == "addiu":
         return "%s = %s + (%s);" % (g(a[0]), g(a[1]), a[2])
+    if op == "lw" and fn_now == "vec_light":  # (a number, not a pointer)
+        o, p = re.fullmatch(r"(-?\d+)\((\w+)\)", a[1]).groups()
+        return "%s = *(const int32_t *)(P(%s) + (%s));" % (g(a[0]), g(p), o)
     if op == "lw":
         o, p = re.fullmatch(r"(-?\d+)\((\w+)\)", a[1]).groups()
         return "%s = *(const uintptr_t *)(P(%s) + (%s) / 4 * sizeof(void *));" % (g(a[0]), g(p), o)
@@ -71,9 +88,16 @@ def one(op, a):
             for i in range(len(e))
         )
     d = elems(a[0])
+    if b == "vzero":
+        return " ".join("%s.f = 0;" % e for e in d)
     x = elems(a[1])
+    was, turned = turned, [None, None]
+    if was[0]:
+        x = pick(x, was[0])
     y = elems(a[2]) if len(a) > 2 and not re.fullmatch(r"\d+", a[2]) else None
-    im = int(a[2]) if len(a) > 2 and y is None else 0
+    im = int(a[2], 0) if len(a) > 2 and y is None else 0
+    if was[1]:
+        y = pick(y, was[1])
     ex = {
         "vmul": "fz(fz(F(%s)) * fz(F(%s)))",
         "vadd": "fz(F(%s)) + fz(F(%s))",
@@ -89,11 +113,27 @@ def one(op, a):
     elif b == "vscl":
         t = ["fz(fz(F(%s)) * fz(F(%s)))" % (x[i], y[0]) for i in range(n)]
     elif b == "vdot":
-        assert n == 1 and len(x) == 4
-        t = [" + ".join("F(%s) * F(%s)" % (x[i], y[i]) for i in range(4))]
+        assert n == 1 and len(x) >= 3
+        t = [" + ".join("F(%s) * F(%s)" % (x[i], y[i]) for i in range(len(x)))]
     elif b == "vdet":
         assert n == 1 and len(x) == 2
         t = ["F(%s) * F(%s) - F(%s) * F(%s)" % (x[0], y[1], x[1], y[0])]
+    elif b == "vmov":
+        t = ["%s.i" % x[i] for i in range(n)]
+    elif b == "vneg":
+        t = ["-F(%s)" % x[i] for i in range(n)]
+    elif b == "vfad":
+        t = [" + ".join("F(%s)" % e for e in x)]
+    elif b == "vavg":
+        t = ["(" + " + ".join("F(%s)" % e for e in x) + ") / %d.f" % len(x)]
+    elif b == "vocp":
+        t = ["1.f - F(%s)" % x[i] for i in range(n)]
+    elif b == "vsat0":
+        t = ["fminf(fmaxf(F(%s), 0.f), 1.f)" % x[i] for i in range(n)]
+    elif b == "vi2uc":  # (the top bits but one, what is below nothing as nothing)
+        t = [" | ".join("(int32_t)((uint32_t)({0} < 0 ? 0 : {0} >> 23) << {1})".format(x[i] + ".i", 8 * i) for i in range(4))]
+    elif b == "vsgn":
+        t = ["(float)((fz(F({0})) > 0) - (fz(F({0})) < 0))".format(x[i]) for i in range(n)]
     elif b == "vrcp":
         t = ["1.f / fz(F(%s))" % x[i] for i in range(n)]
     elif b == "vi2f":
@@ -107,11 +147,10 @@ def one(op, a):
             "%s.i & 0xffff0000" % x[1],
         ]
     elif b in ("vf2iz", "vf2id"):
-        assert im == 0
-        t = ["(int32_t)%s(F(%s))" % ("truncf" if b == "vf2iz" else "floorf", x[i]) for i in range(n)]
+        t = ["whole(%s(F(%s) * %d.f))" % ("truncf" if b == "vf2iz" else "floorf", x[i], 1 << im) for i in range(n)]
     else:
         raise SystemExit("unknown " + op)
-    fld = "i" if b in ("vs2i", "vf2iz", "vf2id") else "f"
+    fld = "i" if b in ("vmov", "vi2uc", "vs2i", "vf2iz", "vf2id") else "f"
     if b in ("vdot", "vdet", "vrcp") and b != "vrcp":
         assert not set(d) & set(x + (y or [])) or True
     return "{ W o[%d]; %s %s }" % (
@@ -127,7 +166,7 @@ while i < len(lines):
     if l[0] == "fn":
         fn_now = l[1]
         print(
-            "void %s_c(const void *a, void *b, int n, const float *k) {\n  static W V[8][4][4]; uintptr_t r[16] = {0}; r[4] = (uintptr_t)a; r[5] = (uintptr_t)b; r[6] = n; r[7] = (uintptr_t)k;\n#define P(x) ((char *)(x))"
+            "int %s_c(const void *a, void *b, int n, const float *k) {\n  static W V[8][4][4]; uintptr_t r[16] = {0}; r[4] = (uintptr_t)a; r[5] = (uintptr_t)b; r[6] = n; r[7] = (uintptr_t)k;\n#define P(x) ((char *)(x))"
             % l[1]
         )
         i += 1
@@ -142,7 +181,7 @@ while i < len(lines):
         i += 2
         continue
     if op == "jr":
-        print("  return;\n}")
+        print("  return (int)r[2];\n}")
         i += 2
         continue
     t = one(op, a)

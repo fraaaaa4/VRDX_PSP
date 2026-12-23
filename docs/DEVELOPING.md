@@ -107,16 +107,22 @@ course's stretches the game wants drawn, 0xc10e how many.
 2. **Pairing** (`join`). When the game shows the frame, every matrix is paired with the one the same thing had a step earlier.
 3. **Working out** (`geo_build`), once for each picture of the PSP, at a moment between the two steps. Models are read once into
    a form that is quick to use (`Kit`). `vec_corners` brings corners to the screen and says which are out of view. `vec_shapes`
-   finds each shape's box, side, distance and shade. `shape` makes the outline.
-4. **Order.** There is no depth buffer, because video memory is full. Shapes are sorted by distance into `geo_at`, as the
-   original does, and drawn far to near.
+   finds each shape's box, side, distance and shade, and whether there is anything of it to see. `vec_edges4` and `vec_edges3`
+   write the outline, with its colour, straight into the list of corners the graphics chip reads.
+4. **Order.** There is no depth buffer, because video memory is full. Shapes are sorted by distance (`order`), as the original
+   does, and drawn far to near.
 5. **Drawing** (`shapes` in `psp.c`): sky, solid shapes, flat shapes (`poly_build`), then the 32X frame buffer's text on top.
+   The solid shapes are a list of the chip's own commands (`fans`), two words a shape.
 
-The original fills every dot that the edge of a shape touches. That is why `shape` makes everything half a dot larger on all
+The original fills every dot that the edge of a shape touches. That is why the outlines are half a dot larger on all
 sides. Without it, thin lines vanish and gaps open between shapes.
 
 Races are drawn at 960 x 512 and brought down to 480 x 272. If that takes the chip too long (`heavy`), it stops by itself.
-`geo_far` is how far the view reaches: `on_vblank` shortens it when the PSP is over 93 % busy, and lets it out again below 80 %.
+`geo_far` is how far the view reaches. `on_vblank` looks at the last three fields, one step of the game, every field: it shortens
+the view when they took 90 % of their time or a field came late, and lets it out again after half a second below 80 %.
+
+The text comes from the frame buffer, which the game soon draws in again. `words_copy` takes it out first, so neither waits for
+the other. `fb_mark` says which 32-byte pieces of each line may hold something; only those are copied and drawn.
 
 All other screens are made of the Mega Drive's layers (`md.c`) and the 32X's frame buffer, both as 8-bit textures.
 
@@ -124,13 +130,24 @@ All other screens are made of the Mega Drive's layers (`md.c`) and the 32X's fra
 
 - **Video memory** is used to the last byte: four 480 x 272 screens and the large picture. Anything new has to go somewhere else.
 - **The cache.** What the graphics chip reads must be written back first. `shapes` does it once, after everything is ready.
+- **`LINE_NEW`** (`vr.h`) tells the PSP that 64 bytes are about to be written whole, so that it does not read them from memory
+  first. What was in them is lost: only use it on whole lines that are yours, and write every byte you want to keep after it. The
+  PC build fills such lines with rubbish, so that a mistake shows.
+- **The code cache** holds 16 KB, less than a race's functions need. `psp/code_order.ld` puts those that run together side by
+  side. It was found from a trace of a race. Without it, or with a linker that does not know the option, the game is a little
+  slower and nothing else.
 - **The chip's corner pointer** goes on by itself from the last corner drawn. The loops use that and send only a count.
 - **Pictures are shown by an interrupt** (`blank_int`), a fixed two fields after their moment. The game's thread never waits for
   the screen.
 
+## The sound
+
+The chips are played sample by sample. After a change to them, compare `PCM=file` of two builds byte by byte. The FM
+voices run from one change of an envelope to the next (`eg_rest`), the tone generators from one edge of the wave to the next.
+
 ## The vector unit
 
-`vec.S` holds the two inner loops. Everything in it exists again in C (`c_corners`, `c_shapes`). `vec_try` compares the two before
+`vec.S` holds the inner loops. Everything in it exists again in C (`c_corners`, `c_shapes`, `c_edges`...). `vec_try` compares the two before
 the first use, and if they disagree the C version is used from then on.
 
 It cannot run on a PC, so `tools/vec2c.py` turns the assembled code back into C (`src/vec_c.c`), and the PC build runs that. If
@@ -169,6 +186,7 @@ Settings in the environment:
 | `SAVE=dir/` | keeps the records there |
 | `PCM=file` | the sound as 16-bit stereo |
 | `MD=1` | writes work RAM and SH-2 memory to `x_ram.bin` at the end |
+| `MARKCHK=1` | checks that everything in the frame buffers lies in pieces marked in `fb_mark` |
 | `MDCHK=n`, `GECHK=n` | every n fields, compares the fast layer or the chip's picture with the plain renderer |
 
 Before a release: a few dozen `RND` sessions of 20000 fields that end with "ran 20000 frames", and pictures of all five courses.

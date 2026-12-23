@@ -154,6 +154,7 @@ int text_draw(u8 *o, int pitch, int x, int y, const char *s, int base) {
 static int on_time;
 static u32 scene_was;
 static void wipe(int x, int y, int w, int h) {
+    memset(fb_mark, 0xff, sizeof fb_mark);
     for (int j = 0; j < h; j++) memset(fb_w + FB_AT(x, y + j), 0, w);
 }
 static void line(int x, int y, const char *s, int base) { text_draw(fb_w + 0x4000, 512, x, y, s, base); }
